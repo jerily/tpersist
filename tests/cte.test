@@ -1,0 +1,128 @@
+# Copyright Jerily LTD. All Rights Reserved.
+# SPDX-License-Identifier: MIT.
+
+package require tcltest 2
+package require tpersist
+namespace import ::tcltest::test
+namespace import ::tpersist::db_*
+
+test cte-compile {one binding namespace through chained definitions, joins and outer pagination} -body {
+    set base [db_cte selected [db_where [db_select users -expr {id}] -expr {id >= :id}]]
+    set step [db_cte second [db_join [db_select selected -expr {selected.id}] profiles -expr {profiles.id = selected.id}]]
+    set query [db_with [db_where [db_select second] -expr {id >= :id}] [list $base $step]]
+    foreach dialect {sqlite postgresql mysql} {
+        set compiled [db_compile [db_limit $query 20] -dialect $dialect -prefix demo -params {id 5}]
+        set sql [dict get $compiled sql]
+        lappend result [list [regexp -all {demo__} $sql] [regexp -all {:p1} $sql] [dict get $compiled params]]
+    }
+    set result
+} -setup {set result {}} -result {{2 2 {p1 5 p2 20}} {2 2 {p1 5 p2 20}} {2 2 {p1 5 p2 20}}}
+
+test cte-scopes {schema qualification and nested definitions shadow correctly} -body {
+    set outer [db_cte sample [db_select [db_table sample -schema main] -columns id]]
+    set inner [db_with [db_select sample -columns id] [list [db_cte sample [db_select items -columns id]]]]
+    set stmt [db_with [db_select sample -columns [list [db_scalar $inner]]] [list $outer]]
+    dict get [db_compile $stmt -prefix demo] sql
+} -result {WITH "sample" AS (SELECT "id" FROM "main"."demo__sample" AS "sample") SELECT (WITH "sample" AS (SELECT "id" FROM "demo__items" AS "items") SELECT "id" FROM "sample") FROM "sample"}
+
+test cte-source {a compound CTE can supply a scalar or an INSERT} -body {
+    set one [db_select -expr {1 AS n}]
+    set query [db_with [db_select numbers -columns n] [list [db_cte numbers [db_union $one $one]]]]
+    set insert [db_insert_select [db_insert dest] n $query]
+    set scalar [db_select -columns [list [db_scalar $query]]]
+    list [dict get [db_compile $insert] sql] [dict get [db_compile $scalar] sql]
+} -result [list {INSERT INTO "dest" ("n") WITH "numbers" AS (SELECT :p1 AS "n" UNION SELECT :p2 AS "n") SELECT "n" FROM "numbers"} \
+    {SELECT (WITH "numbers" AS (SELECT :p1 AS "n" UNION SELECT :p2 AS "n") SELECT "n" FROM "numbers")}]
+
+test cte-validation {invalid or misplaced references and edited dictionaries fail at compile time} -body {
+    set read [db_select t -columns id]
+    set seed [db_select -expr {1}]
+    set recursive [db_union $seed $read -all]
+    set double [db_join $read [db_table t -as other] -expr {other.id=t.id}]
+    set nullable [db_join [db_select edges -columns id] t [db_expr {t.id=edges.id}] -type left]
+    set hidden [db_select -columns [list [db_scalar $read]]]
+    set invalid [list \
+        [db_with $read {}] [db_with $read [list [db_cte t $seed] [db_cte t $seed]]] \
+        [db_with $read [list [db_cte q $read] [db_cte t $seed]]] \
+        [db_with $read [list [db_cte t $recursive]]] \
+        [db_with $read [list [db_cte t $read]] -recursive] \
+        [db_with $read [list [db_cte t [db_union $read $seed]]] -recursive] \
+        [db_with $read [list [db_cte t [db_union $seed $double]]] -recursive] \
+        [db_with $read [list [db_cte t [db_union $seed $nullable]]] -recursive] \
+        [db_with $read [list [db_cte t [db_union $seed $hidden]]] -recursive] \
+        [db_with $read [list [db_cte t $seed -columns {a b}]]] \
+        [db_with $read [list [db_cte t $seed -columns {x x}]]] \
+        [db_with $read [list [db_cte t [db_update products]]]] \
+        [db_with $read [list [db_cte demo__t $seed]]] \
+        [db_with $read [list [db_cte t [db_union $seed [db_select users]] -columns {a b}]]] \
+        [db_union $read [db_select t -columns {id a}]] \
+        [dict replace $read recursive 1] [dict replace $recursive table [db_table t]] \
+        [db_select -expr {*}] [db_join $seed t [db_expr {1=1}]] \
+        [db_with [db_select t -expr {MATCH_SCORE(search, 'term')}] [list [db_cte t $seed]]]]
+    foreach stmt $invalid {
+        if {![catch {db_compile $stmt -prefix demo} msg opts]} {error "compiled invalid statement: $stmt"}
+        if {[dict get $opts -errorcode] ne {TPERSIST VALIDATION}} {error $msg}
+    }
+    return ok
+} -result ok
+
+test cte-depth {edited query dictionaries are also subject to a nesting limit} -body {
+    set query [db_select -expr {1}]
+    for {set i 0} {$i < 110} {incr i} {
+        set query [db_with [db_select x] [list [db_cte x $query]]]
+    }
+    catch {db_compile $query} msg opts
+    list [dict get $opts -errorcode] $msg
+} -result {{TPERSIST VALIDATION} {query nesting exceeds 100 levels}}
+
+package require tpersist::oo
+test cte-oo {CTE and union methods use ordinary dictionaries and keep forks independent} -body {
+    set query [::tpersist::oo::Query new [db_select -expr {1}]]
+    set fork [$query fork]
+    try {
+        $fork union [db_select other]
+        $fork with [list [db_cte other [db_select -expr {2}]]]
+        list [dict exists [$query statement] union] [dict get [$fork compile] sql]
+    } finally {$query destroy; $fork destroy}
+} -result {0 {WITH "other" AS (SELECT :p1) SELECT :p2 UNION SELECT * FROM "other"}}
+
+foreach dialect {sqlite postgresql mysql} {
+    if {$dialect eq "sqlite"} {
+        ::tcltest::testConstraint $dialect [expr {![catch {package require tpersist-sqlite}]}]
+    } else {
+        ::tcltest::testConstraint $dialect [info exists ::env(TPERSIST_TEST_[string toupper $dialect])]
+    }
+    test cte-execute-$dialect {recursive traversal, shared parameters, and UNION duplicate handling} \
+        -constraints $dialect -setup {
+            if {$dialect eq "sqlite"} {
+                set db [db_connect -database :memory:]
+            } else {
+                set db [db_connect -dialect $dialect {*}$::env(TPERSIST_TEST_[string toupper $dialect])]
+            }
+        } -body {
+            # Represent a tree as four ordinary rows with edges from parent to child.
+            set tree [db_select -expr {1 AS id, 0 AS parent}]
+            foreach {id parent} {2 1 3 1 4 2} {
+                set tree [db_union $tree [db_select -expr "$id, $parent"] -all]
+            }
+            set anchor [db_select -columns [list [db_param start -type integer]]]
+            set child [db_join [db_select nodes -expr {nodes.id}] visited -expr {visited.id=nodes.parent}]
+            set walk [db_cte visited [db_union $anchor $child -all] -columns id]
+            set query [db_with [db_select visited -columns id] [list [db_cte nodes $tree] $walk] -recursive]
+            set rows [dict get [db_execute $db [db_order_by $query id] -params {start 1}] rows]
+            set one [db_select -expr {1 AS n}]
+            set duplicates {}
+            foreach flags {{} -all} {
+                set statement [db_union $one $one {*}$flags]
+                lappend duplicates [llength [dict get [db_execute $db $statement] rows]]
+            }
+            set number [db_param stop -type integer]
+            set term [db_where [db_select counts -expr {n+1}] [db_lt [db_col n] $number]]
+            set counter [db_cte counts [db_union [db_select -expr {1}] $term -all] -columns n]
+            set query [db_order_by [db_with [db_select counts -columns n] [list $counter] -recursive] n]
+            set page [db_limit [db_offset $query 1] 3]
+            list [lmap row $rows {dict get $row id}] $duplicates \
+                [dict get [db_execute $db $page -params {stop 12}] rows]
+        } -cleanup {db_disconnect $db} -result {{1 2 3 4} {1 2} {{n 2} {n 3} {n 4}}}
+}
+::tcltest::cleanupTests
