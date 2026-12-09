@@ -44,6 +44,7 @@ become raw SQL. Constructors may defer detailed validation to compilation.
 | `db_match`, `db_match_score` | `virtualColumn queryValueOrParameter` |
 | `db_add`, `db_sub`, `db_mul`, `db_div` | `left right` |
 | `db_and`, `db_or` | `expression ?expression ...?` |
+| `db_coalesce` | `firstExpression secondExpression ?expression ...?` |
 | `db_not`, `db_is_null`, `db_is_not_null` | `expression` |
 | `db_in`, `db_not_in` | `expression expressionList` |
 | `db_asc`, `db_desc` | `expression` (ORDER BY only) |
@@ -86,8 +87,13 @@ for that call. The optional OO layer forwards the same options, for example
 Supported syntax includes `MATCH`, `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, arithmetic
 `+ - * /`, unary signs, parentheses, `AND`, `OR`, `NOT`, `LIKE`, `NOT LIKE`,
 `IN`, `NOT IN`, `IS NULL`, and `IS NOT NULL`. Functions are limited to `COUNT`,
-`SUM`, `AVG`, `MIN`, `MAX`, and `MATCH_SCORE`. `COUNT(*)` is supported. Empty IN lists follow
+`SUM`, `AVG`, `MIN`, `MAX`, `COALESCE`, and `MATCH_SCORE`. `COUNT(*)` is supported. Empty IN lists follow
 the builder's true/false rules. Aliases require explicit `AS`.
+
+`COALESCE` returns the first non-NULL argument, or SQL NULL when all arguments
+are NULL. Supply two or more expressions of compatible types. For example,
+`db_expr {COALESCE(nickname, name, 'Anonymous')}` is equivalent to
+`db_coalesce [db_col nickname] [db_col name] [db_value Anonymous -type text]`.
 
 Precedence, from strongest to weakest, is unary signs, multiplication/division,
 addition/subtraction, comparisons/IN/LIKE/IS NULL, NOT, AND, OR. Arithmetic of

@@ -46,6 +46,16 @@ test sqlite-config {dictionary connections use autocommit and enforce foreign ke
     } finally {db_disconnect $db}
 } -result {sqlite 1 0}
 
+test sqlite-coalesce {NULL falls through while an empty string is returned as a value} -constraints sqlite -setup {
+    set db [fresh]
+    db_execute $db [db_values [db_insert users] {name Alice}]
+    db_execute $db [db_values [db_insert users] {name Bob note {}}]
+} -body {
+    set query [db_select users -expr {COALESCE(note, name, 'unknown') AS display, COALESCE(NULL, NULL) AS missing}]
+    set rows [dict get [db_execute $db [db_order_by $query id]] rows]
+    lmap row $rows {list [dict get $row display] [dict exists $row missing]}
+} -cleanup {db_disconnect $db} -result {{Alice 0} {{} 0}}
+
 test sqlite-1.1 {CRUD workflow with a reusable named query template} -constraints sqlite -setup {
     set db [fresh]
     populate $db
