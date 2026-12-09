@@ -126,17 +126,27 @@ static int build(TpContext *c, const char *cmd, int objc, Tcl_Obj *const v[], Tc
     } else if (!strcmp(cmd,"alias")) {
         ARGS(3,3,"expression name"); d=TpNode(c,cmd);
         TpPut(c,d,"expr",v[1]); TpPut(c,d,"name",v[2]);
+    } else if (!strcmp(cmd,"cte")) {
+        ARGS(3,5,"name selectStatement ?-columns columnList?");
+        if (objc != 3 && (objc != 5 || strcmp(OPT(3),"-columns")))
+            return TpError(c,"ARGS","expected -columns columnList");
+        d=TpDict(c);
+        TpPut(c,d,"name",v[1]);
+        TpPut(c,d,"query",v[2]);
+        if (objc == 5) TpPut(c,d,"columns",v[4]);
     } else if (contains("select insert update delete",cmd)) {
-        ARGS(2,4,"table ?-columns columnList?");
-        if (objc!=2 && (strcmp(cmd,"select") || objc!=4 || strcmp(OPT(2),"-columns")))
-            return TpError(c,"ARGS","only select accepts -columns");
+        ARGS(2,4,"?table? ?-columns columnList?");
+        int isSelect = !strcmp(cmd,"select");
+        int tableless = isSelect && objc == 3 && !strcmp(OPT(1),"-columns");
+        if (!tableless && objc != 2 && (!isSelect || objc != 4 || strcmp(OPT(2),"-columns")))
+            return TpError(c,"ARGS","expected a table or SELECT projection list");
         d=TpDict(c); TpPut(c,d,"version",TpInt(c,1)); TpPut(c,d,"kind",TpStr(c,cmd));
-        TpPut(c,d,"table",TpTable(c,v[1]));
-        if (!strcmp(cmd,"select")) {
+        if (!tableless) TpPut(c,d,"table",TpTable(c,v[1]));
+        if (isSelect) {
             Tcl_Obj *cols=TpList(c);
-            if (objc==4) {
+            if (objc > 2) {
                 TpSize n; Tcl_Obj **items;
-                if (Tcl_ListObjGetElements(c->interp,v[3],&n,&items)!=TCL_OK) return TCL_ERROR;
+                if (Tcl_ListObjGetElements(c->interp,v[objc-1],&n,&items)!=TCL_OK) return TCL_ERROR;
                 if (!n) return TpError(c,"VALIDATION","select requires at least one column");
                 for (TpSize i=0;i<n;i++) Tcl_ListObjAppendElement(NULL,cols,TpColumn(c,items[i]));
             } else Tcl_ListObjAppendElement(NULL,cols,TpNode(c,"star"));
@@ -150,8 +160,31 @@ static int build(TpContext *c, const char *cmd, int objc, Tcl_Obj *const v[], Tc
             return TpError(c,"VALIDATION","expected a version 1 statement dictionary");
         k=Tcl_GetString(kind);
         if (!contains("select insert update delete",k)) return TpError(c,"VALIDATION","unknown statement kind");
+        if (TpGet(c,v[1],"union") && !contains("with union order_by limit offset clear",cmd))
+            return TpError(c,"VALIDATION","clause is not valid on a UNION result");
         d=TpOwn(c,Tcl_DuplicateObj(v[1]));
-        if (!strcmp(cmd,"where") || !strcmp(cmd,"having")) {
+        if (!strcmp(cmd,"with")) {
+            ARGS(3,4,"selectStatement cteList ?-recursive?");
+            if (strcmp(k,"select")) return TpError(c,"VALIDATION","WITH requires a SELECT");
+            if (objc == 4 && strcmp(OPT(3),"-recursive")) return TpError(c,"ARGS","expected -recursive");
+            TpPut(c,d,"with",v[2]);
+            Tcl_DictObjRemove(NULL,d,TpStr(c,"recursive"));
+            if (objc == 4) TpPut(c,d,"recursive",TpInt(c,1));
+        } else if (!strcmp(cmd,"union")) {
+            ARGS(3,4,"leftSelect rightSelect ?-all?");
+            Tcl_Obj *rightKind=TpGet(c,v[2],"kind");
+            if (strcmp(k,"select") || !rightKind || strcmp(Tcl_GetString(rightKind),"select"))
+                return TpError(c,"VALIDATION","UNION requires two SELECTs");
+            if (objc == 4 && strcmp(OPT(3),"-all")) return TpError(c,"ARGS","expected -all");
+            Tcl_Obj *operands=TpDict(c);
+            TpPut(c,operands,"left",v[1]);
+            TpPut(c,operands,"right",v[2]);
+            TpPut(c,operands,"all",TpInt(c,objc == 4));
+            d=TpDict(c);
+            TpPut(c,d,"version",TpInt(c,1));
+            TpPut(c,d,"kind",TpStr(c,"select"));
+            TpPut(c,d,"union",operands);
+        } else if (!strcmp(cmd,"where") || !strcmp(cmd,"having")) {
             ARGS(3,3,"statement predicate");
             if ((!strcmp(cmd,"where") && !contains("select update delete",k)) ||
                 (!strcmp(cmd,"having") && strcmp(k,"select"))) return TpError(c,"VALIDATION","clause is not valid for this statement");
@@ -231,9 +264,10 @@ static int build(TpContext *c, const char *cmd, int objc, Tcl_Obj *const v[], Tc
             TpPut(c,d,"joins",items);
         } else if (!strcmp(cmd,"clear")) {
             ARGS(3,3,"statement clause");
-            if(!contains("where having order_by group_by returning limit offset distinct values insert_select joins on_conflict",OPT(2)))
+            if(!contains("where having order_by group_by returning limit offset distinct values insert_select joins on_conflict with",OPT(2)))
                 return TpError(c,"ARGS","unknown clause to clear");
             Tcl_DictObjRemove(NULL,d,v[2]);
+            if (!strcmp(OPT(2),"with")) Tcl_DictObjRemove(NULL,d,TpStr(c,"recursive"));
         } else return TpError(c,"ARGS","unknown builder command");
     }
     *out=d;
@@ -247,7 +281,10 @@ static int build(TpContext *c, const char *cmd, int objc, Tcl_Obj *const v[], Tc
 static int expressionArgs(TpContext *c,const char *cmd,int objc,Tcl_Obj *const objv[],int *outc,Tcl_Obj ***outv) {
     int index=2, list=0;
     TpParseMode mode;
-    if(!strcmp(cmd,"select")) { mode=TP_PARSE_COLUMNS; list=1; }
+    if(!strcmp(cmd,"select")) {
+        mode=TP_PARSE_COLUMNS; list=1;
+        if (objc == 3 && !strcmp(Tcl_GetString(objv[1]),"-expr")) index=1;
+    }
     else if(!strcmp(cmd,"where") || !strcmp(cmd,"having")) mode=TP_PARSE_PREDICATE;
     else if(!strcmp(cmd,"join")) { mode=TP_PARSE_PREDICATE; index=3; }
     else if(!strcmp(cmd,"order_by")) { mode=TP_PARSE_ORDER; list=1; }

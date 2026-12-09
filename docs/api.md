@@ -19,6 +19,7 @@ destructor and no connection is needed to build or compile a statement.
 | Command | Result |
 |---|---|
 | `db_select table ?-columns columnList?` or `db_select table -expr text` | SELECT, with `*` as the default projection |
+| `db_select -expr text` or `db_select -columns expressionList` | SELECT a projection without FROM, including a constant seed for recursion |
 | `db_insert table` | INSERT; no assignments means a default-values insert |
 | `db_update table` | UPDATE; requires assignments before compilation |
 | `db_delete table` | DELETE |
@@ -202,7 +203,7 @@ set update [db_values [db_update users] [dict create \
 
 Repeated assignment keys replace their earlier values. Supported `db_clear`
 clauses are `where`, `having`, `order_by`, `group_by`, `returning`, `limit`,
-`offset`, `distinct`, `values`, `insert_select`, `joins`, and `on_conflict`. Removing a filter from UPDATE or
+`offset`, `distinct`, `values`, `insert_select`, `joins`, `on_conflict`, and `with`. Clearing `with` also removes its recursive flag. Removing a filter from UPDATE or
 DELETE allows all rows to be affected, following ordinary SQL semantics.
 
 Use `db_scalar selectStatement` inside a SELECT expression. Its source must
@@ -219,6 +220,58 @@ set latest [db_limit [db_order_by $latest -expr {effective_at DESC}] 1]
 set source [db_select [db_table items -as i] -columns [list id [db_alias [db_scalar $latest] price]]]
 set copy [db_insert_select [db_insert price_snapshot] {item_id price} $source]
 ```
+
+## Common table expressions and unions
+
+| Command | Result |
+|---|---|
+| `db_cte name query ?-columns names?` | A named SELECT definition with an optional list of output names |
+| `db_with query cteList ?-recursive?` | A SELECT with the supplied ordered definitions, replacing any previous WITH clause |
+| `db_union leftSelect rightSelect ?-all?` | A compound SELECT. UNION removes duplicate rows and UNION ALL retains them. |
+
+Use the CTE name as a table in later definitions and in the consuming query.
+Each definition has its own SELECT scope. A schema-qualified table always
+selects a physical table. A table prefix applies to physical tables inside
+all definitions, while CTE references keep their declared names.
+
+```tcl
+set adults [db_where [db_select users -expr {id, name}] -expr {age >= 18}]
+set query [db_with [db_select adults -expr {name}] [list [db_cte adults $adults]]]
+set rows [dict get [db_execute $connection [db_order_by $query name]] rows]
+```
+
+With `-recursive`, a definition may combine an anchor SELECT and a recursive
+SELECT with `db_union`. The recursive SELECT can read the definition once,
+directly in FROM or an inner join, including the base table of a left join.
+Other definitions in the same list can be ordinary CTEs. The database handles
+the iteration and applies its recursion limits. Choose a terminating predicate
+for UNION ALL, including when traversing data that may contain cycles.
+
+```tcl
+set seed [db_select -expr {1}]
+set step [db_select numbers -expr {n + 1}]
+set step [db_where $step [db_lt [db_col n] [db_param stop -type integer]]]
+set numbers [db_cte numbers [db_union $seed $step -all] -columns {n}]
+set query [db_with [db_select numbers -columns n] [list $numbers] -recursive]
+set page [db_limit [db_offset [db_order_by $query n] 1] 3]
+db_execute $connection $page -params {stop 5}
+```
+
+The example returns 2, 3, and 4. All definitions, union operands and the outer
+SELECT share the normal parameter bindings. Explicit parameter types are
+especially useful when comparing against computed columns on SQLite.
+
+The compiler checks known projection widths across a union and against
+declared CTE column lists. A wildcard can leave the width for the database
+to determine. CTE names must be distinct within their list, fit in 63 bytes
+and avoid the reserved `__tpfts_` prefix. Forward references and mutual
+recursion are rejected. Keep aggregate, grouping and sorting operations on
+recursive results in the consuming SELECT for portability.
+
+Apply `db_order_by`, `db_limit` and `db_offset` to a compound SELECT to
+sort and page the combined result. A SELECT with its own clauses can also
+be passed as an operand. Use ordering or filters on each arm for behavior
+specific to that arm.
 
 ## Compilation and parameters
 
@@ -476,6 +529,10 @@ Optional keys correspond to clauses: `where`, `having`, `joins`, `order_by`,
 `group_by`, `limit`, `offset`, `distinct`, `values`, `returning`, and `on_conflict`. Predicate
 and expression clauses contain lists of expression dictionaries. `values` maps
 column names to expression dictionaries. A join has `table`, `on`, and `type`.
+A SELECT can omit `table` when it has an explicit projection. A compound
+SELECT uses a `union` dictionary with `left`, `right`, and boolean `all`.
+Either form can carry `with`, an ordered list of dictionaries with `name`,
+`query`, and optional `columns`, and an optional `recursive` boolean.
 `on_conflict` contains a `columns` list and a `values` assignment dictionary.
 `db_define_table` returns a separate versioned dictionary with kind `table_def`.
 
@@ -492,7 +549,7 @@ native codes. Database errors retain the driver's error code and SQLSTATE when
 provided; some driver errors use `NONE`.
 
 This release has no ORM tracking, relationship loading, migration generation,
-connection pool, raw SQL API, CTEs, window functions, or
+connection pool, raw SQL API, window functions, or
 table aliases on write statements. RETURNING requires SQLite 3.35+ or PostgreSQL
 and is rejected for MySQL. Backend capabilities and type semantics remain those
 of the actual database and installed TDBC driver.

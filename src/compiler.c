@@ -7,8 +7,16 @@
 #include <math.h>
 #include "search_unicode.h"
 
+typedef struct CteScope {
+    struct CteScope *outer;
+    Tcl_Obj *names;             /* Normalized name -> declaration index. */
+    TpSize visible;             /* Earlier declarations visible in this body. */
+    int recursive, bodyDepth, selfDepth, selfUsed;
+} CteScope;
+
 typedef struct QueryScope {
     Tcl_Obj *statement;
+    CteScope *ctes;
     struct QueryScope *outer;
 } QueryScope;
 
@@ -20,6 +28,8 @@ typedef struct {
     unsigned int serial;
     Tcl_Obj *prefix, *writeTarget, *searchNamed;
     QueryScope *scope;
+    CteScope *ctes;
+    int queryDepth;
     int conflictUpdate;
     int depth;
 } Compiler;
@@ -143,18 +153,68 @@ static int qualifier(Compiler *p, Tcl_Obj *name) {
     return identifier(p, name);
 }
 
-static int table(Compiler *p,Tcl_Obj *d,int aliases) {
+/* Quoted PostgreSQL names are exact. SQLite folds ASCII identifiers and
+ * the portable MySQL spelling uses the same canonical case. */
+static Tcl_Obj *cteKey(Compiler *p, Tcl_Obj *name) {
+    if (!strcmp(p->dialect,"postgresql")) return name;
+    TpSize length;
+    const char *s = Tcl_GetStringFromObj(name,&length);
+    Tcl_DString key;
+    Tcl_DStringInit(&key);
+    Tcl_DStringAppend(&key,s,length);
+    char *bytes = Tcl_DStringValue(&key);
+    for (TpSize i=0; i<length; i++) {
+        if (bytes[i]>='A' && bytes[i]<='Z') bytes[i] += 'a'-'A';
+    }
+    Tcl_Obj *result = TpOwn(&p->c,Tcl_NewStringObj(bytes,length));
+    Tcl_DStringFree(&key);
+    return result;
+}
+
+static CteScope *findCte(Compiler *p, CteScope *scope, Tcl_Obj *name, Tcl_WideInt *index) {
+    if (!scope) return NULL;
+    Tcl_Obj *key = cteKey(p,name);
+    for (; scope; scope=scope->outer) {
+        Tcl_Obj *entry=NULL;
+        Tcl_DictObjGet(NULL,scope->names,key,&entry);
+        if (entry) {
+            Tcl_GetWideIntFromObj(NULL,entry,index);
+            return scope;
+        }
+    }
+    return NULL;
+}
+
+enum { WRITE_TABLE, READ_TABLE, NULLABLE_TABLE };
+
+static int table(Compiler *p,Tcl_Obj *d,int role) {
     TRY(keys(p,d,"node name schema alias"));
     Tcl_Obj *node=required(p,d,"node"), *name=required(p,d,"name");
     if(!node || !name) return TCL_ERROR;
     if(strcmp(Tcl_GetString(node),"table")) return TpError(&p->c,"VALIDATION","expected a table expression");
     Tcl_Obj *schema=TpGet(&p->c,d,"schema"), *alias=TpGet(&p->c,d,"alias");
-    if(schema) { TRY(identifier(p,schema)); ADD("."); }
-    TRY(physicalIdentifier(p,name));
-    /* Preserve logical qualifiers in projections and JOIN predicates. */
-    if(p->prefix && aliases && !alias) alias=name;
+    Tcl_WideInt index;
+    CteScope *cte = !schema && role != WRITE_TABLE ? findCte(p,p->ctes,name,&index) : NULL;
+    if (cte) {
+        if (index >= cte->visible) {
+            if (index != cte->visible || p->queryDepth != cte->selfDepth)
+                return TpError(&p->c,"VALIDATION","forward or misplaced recursive CTE reference");
+            if (role == NULLABLE_TABLE || cte->selfUsed)
+                return TpError(&p->c,"VALIDATION","recursive CTE requires one non-nullable self-reference");
+            cte->selfUsed=1;
+        }
+        TRY(identifier(p,name));
+    } else {
+        Tcl_Obj *physical = p->prefix ? physicalName(&p->c,p->prefix,name) : name;
+        if (!physical) return TCL_ERROR;
+        if (!schema && p->prefix && findCte(p,p->ctes,physical,&index))
+            return TpError(&p->c,"VALIDATION","CTE name collides with a prefixed table name");
+        if(schema) { TRY(identifier(p,schema)); ADD("."); }
+        TRY(identifier(p,physical));
+        if(p->prefix && role != WRITE_TABLE && !alias) alias=name;
+    }
     if(alias) {
-        if(!aliases) return TpError(&p->c,"UNSUPPORTED","table aliases on write statements are not supported");
+        if(role == WRITE_TABLE) return TpError(&p->c,"UNSUPPORTED","table aliases on write statements are not supported");
         ADD(" AS "); TRY(identifier(p,alias));
     }
     return TCL_OK;
@@ -335,26 +395,20 @@ static int bind(Compiler *p,Tcl_Obj *value,Tcl_Obj *name,const char *type,int nu
 #define ORDERING TP_ORDERING
 #define STAR TP_STAR
 static int expression(Compiler *p,Tcl_Obj *d,int flags);
-static int statement(Compiler *p,Tcl_Obj *d,int ensureWhere);
+typedef struct {
+    TpSize count;   /* -1 when no arm supplies a known width. */
+    int wildcard;
+} ProjectionWidth;
 
-/* Compile into the enclosing statement so parameters share one binding namespace. */
+static int statement(Compiler *p,Tcl_Obj *d,int ensureWhere,ProjectionWidth *width);
+
+/* Scalar and INSERT sources must project explicit columns in every arm. */
 static int selectSource(Compiler *p, Tcl_Obj *query, TpSize width, int ensureWhere) {
-    Tcl_Obj *kind = required(p, query, "kind");
-    if (!kind || strcmp(Tcl_GetString(kind), "select"))
-        return TpError(&p->c, "VALIDATION", "expected a SELECT statement");
-    Tcl_Obj *columns = required(p, query, "columns");
-    if (!columns) return TCL_ERROR;
-    TpSize count;
-    Tcl_Obj **items;
-    TRY(Tcl_ListObjGetElements(p->c.interp, columns, &count, &items));
-    if (count != width) return TpError(&p->c, "VALIDATION", "SELECT projection width does not match");
-    for (TpSize i = 0; i < count; i++) {
-        Tcl_Obj *node = required(p, items[i], "node");
-        if (!node) return TCL_ERROR;
-        if (!strcmp(Tcl_GetString(node), "star"))
-            return TpError(&p->c, "VALIDATION", "SELECT source requires explicit projections");
-    }
-    return statement(p, query, ensureWhere);
+    ProjectionWidth actual;
+    TRY(statement(p,query,ensureWhere,&actual));
+    if (actual.wildcard) return TpError(&p->c,"VALIDATION","SELECT source requires explicit projections");
+    if (actual.count != width) return TpError(&p->c,"VALIDATION","SELECT projection width does not match");
+    return TCL_OK;
 }
 
 static int searchArgument(Compiler *p, Tcl_Obj *arg) {
@@ -395,10 +449,12 @@ static int sameQualifier(Compiler *p,Tcl_Obj *left,Tcl_Obj *right) {
 
 /* A virtual field belongs to the FROM table unless its qualifier selects
  * another visible table. Nested SELECTs may refer to an enclosing alias. */
-static Tcl_Obj *searchTable(Compiler *p,Tcl_Obj *wanted) {
+static Tcl_Obj *searchTable(Compiler *p,Tcl_Obj *wanted,CteScope **ctes) {
     for (QueryScope *scope = p->scope; scope; scope = scope->outer) {
-        Tcl_Obj *base = required(p,scope->statement,"table");
-        if (!base || !wanted) return base;
+        Tcl_Obj *base = TpGet(&p->c,scope->statement,"table");
+        if (!base) continue;
+        *ctes=scope->ctes;
+        if (!wanted) return base;
         Tcl_Obj *alias = tableQualifier(p,base);
         if (!alias || sameQualifier(p,alias,wanted)) return alias ? base : NULL;
         Tcl_Obj *joins = TpGet(&p->c,scope->statement,"joins");
@@ -445,10 +501,14 @@ static int searchExpression(Compiler *p,Tcl_Obj *d,int score) {
     /* The expression parser performs structural validation before a SELECT
      * exists. Resolve aliases and physical artifact names during compilation. */
     if (!p->scope) return searchArgument(p,query);
-    Tcl_Obj *ref = searchTable(p,qual);
+    CteScope *ctes=NULL;
+    Tcl_Obj *ref = searchTable(p,qual,&ctes);
     if (!ref) return TCL_ERROR;
     Tcl_Obj *base = required(p,ref,"name"), *outer = tableQualifier(p,ref);
     if (!base || !outer) return TCL_ERROR;
+    Tcl_WideInt index;
+    if (!TpGet(&p->c,ref,"schema") && findCte(p,ctes,base,&index))
+        return TpError(&p->c,"VALIDATION","full-text search requires a physical table");
     if (p->prefix) base = physicalName(&p->c,p->prefix,base);
     if (!base) return TCL_ERROR;
 
@@ -638,48 +698,206 @@ static int pagination(Compiler *p,Tcl_Obj *d) {
     return TCL_OK;
 }
 
-static int statementBody(Compiler *p,Tcl_Obj *d,int ensureWhere) {
-    Tcl_Obj *version=required(p,d,"version"), *kind=required(p,d,"kind"), *source=required(p,d,"table");
-    if(!version || !kind || !source) return TCL_ERROR;
+static int simpleSelect(Compiler *p, Tcl_Obj *d, int ensureWhere, ProjectionWidth *width) {
+    Tcl_Obj *source=TpGet(&p->c,d,"table");
+    ADD("SELECT "); Tcl_Obj *distinct=TpGet(&p->c,d,"distinct");
+    if(distinct) { int b; TRY(Tcl_GetBooleanFromObj(p->c.interp,distinct,&b)); if(b) ADD("DISTINCT "); }
+    Tcl_Obj *columns=required(p,d,"columns");
+    if (!columns) return TCL_ERROR;
+    Tcl_Obj **items;
+    TpSize count;
+    TRY(Tcl_ListObjGetElements(p->c.interp,columns,&count,&items));
+    if (!count) return TpError(&p->c,"VALIDATION","projection list cannot be empty");
+    width->count=count;
+    width->wildcard=0;
+    for (TpSize i=0; i<count; i++) {
+        if (i) ADD(", ");
+        TRY(expression(p,items[i],PROJECTION | (source ? STAR : 0)));
+        if (!strcmp(Tcl_GetString(TpGet(&p->c,items[i],"node")),"star")) {
+            width->count=-1;
+            width->wildcard=1;
+        }
+    }
+    if (source) { ADD(" FROM "); TRY(table(p,source,READ_TABLE)); }
+    Tcl_Obj *joins=TpGet(&p->c,d,"joins");
+    if(joins) {
+        TpSize n; Tcl_Obj **v; TRY(Tcl_ListObjGetElements(p->c.interp,joins,&n,&v));
+        if (n && !source) return TpError(&p->c,"VALIDATION","JOIN requires a FROM table");
+        for(TpSize i=0;i<n;i++) {
+            TRY(keys(p,v[i],"type table on"));
+            Tcl_Obj *t=required(p,v[i],"type"), *src=required(p,v[i],"table"), *on=required(p,v[i],"on");
+            if(!t || !src || !on) return TCL_ERROR;
+            if(!strcmp(Tcl_GetString(t),"inner")) ADD(" INNER JOIN ");
+            else if(!strcmp(Tcl_GetString(t),"left")) ADD(" LEFT JOIN ");
+            else return TpError(&p->c,"VALIDATION","unsupported join type");
+            TRY(table(p,src,!strcmp(Tcl_GetString(t),"left") ? NULLABLE_TABLE : READ_TABLE)); ADD(" ON "); TRY(expression(p,on,0));
+        }
+    }
+    /* SQLite needs a WHERE to distinguish UPSERT from a join condition. */
+    if (ensureWhere) {
+        Tcl_Obj *where = TpGet(&p->c,d,"where");
+        TpSize count = 0;
+        if (where) TRY(Tcl_ListObjLength(p->c.interp,where,&count));
+        if (!count) ADD(" WHERE 1");
+    }
+    TRY(clause(p,d,"where"," WHERE "," AND ",0,0));
+    TRY(clause(p,d,"group_by"," GROUP BY ",", ",0,0));
+    TRY(clause(p,d,"having"," HAVING "," AND ",0,0));
+    return TCL_OK;
+}
+
+/* SQLite does not accept a parenthesized SELECT as a union arm. A derived
+ * table preserves a branch-local WITH, pagination, or right-side grouping. */
+static int wrapUnionArm(Compiler *p, Tcl_Obj *query, int right) {
+    return TpGet(&p->c,query,"with") || TpGet(&p->c,query,"order_by")
+        || TpGet(&p->c,query,"limit") || TpGet(&p->c,query,"offset")
+        || (right && TpGet(&p->c,query,"union"));
+}
+
+static int unionArm(Compiler *p, Tcl_Obj *query, int wrap, int ensureWhere, ProjectionWidth *width) {
+    if (wrap) ADD("SELECT * FROM (");
+    TRY(statement(p,query,ensureWhere && !wrap,width));
+    if (wrap) {
+        ADD(") AS "); TRY(identifier(p,TpStr(&p->c,"_tp_union")));
+        if (ensureWhere) ADD(" WHERE 1");
+    }
+    return TCL_OK;
+}
+
+static int compoundSelect(Compiler *p,Tcl_Obj *operands,int ensureWhere,ProjectionWidth *width) {
+    TRY(keys(p,operands,"left right all"));
+    Tcl_Obj *left=required(p,operands,"left"), *right=required(p,operands,"right");
+    Tcl_Obj *all=required(p,operands,"all");
+    if (!left || !right || !all) return TCL_ERROR;
+    int keep;
+    TRY(Tcl_GetBooleanFromObj(p->c.interp,all,&keep));
+    ProjectionWidth leftWidth,rightWidth;
+    TRY(unionArm(p,left,wrapUnionArm(p,left,0),0,&leftWidth));
+    ADD(keep ? " UNION ALL " : " UNION ");
+    /* Only the right arm of the definition's top-level UNION may read the
+     * definition itself. A derived table would hide that direct reference. */
+    CteScope *owner=p->ctes;
+    while (owner && owner->bodyDepth!=p->queryDepth) owner=owner->outer;
+    int wrap=wrapUnionArm(p,right,1);
+    if (owner && owner->recursive && !wrap)
+        owner->selfDepth=p->queryDepth+1;
+    int code=unionArm(p,right,wrap,ensureWhere,&rightWidth);
+    if (owner) owner->selfDepth=0;
+    TRY(code);
+    if (leftWidth.count >= 0 && rightWidth.count >= 0 && leftWidth.count != rightWidth.count)
+        return TpError(&p->c,"VALIDATION","UNION projection widths do not match");
+    width->count=(leftWidth.count >= 0) ? leftWidth.count : rightWidth.count;
+    width->wildcard=leftWidth.wildcard || rightWidth.wildcard;
+    return TCL_OK;
+}
+
+static int cteDefinitions(Compiler *p, CteScope *scope, Tcl_Obj *definitions) {
+    TpSize count;
+    Tcl_Obj **items;
+    TRY(Tcl_ListObjGetElements(p->c.interp,definitions,&count,&items));
+    if (!count) return TpError(&p->c,"VALIDATION","WITH requires at least one definition");
+    scope->names=TpDict(&p->c);
+    for (TpSize i=0; i<count; i++) {
+        TRY(keys(p,items[i],"name query columns"));
+        Tcl_Obj *name=required(p,items[i],"name");
+        if (!name) return TCL_ERROR;
+        TRY(validIdentifier(p,name));
+        /* Keep statement-local names distinct from generated physical FTS objects. */
+        if (Tcl_StringCaseMatch(Tcl_GetString(name),"__tpfts_*",1))
+            return TpError(&p->c,"VALIDATION","reserved full-text CTE name");
+        if (strlen(Tcl_GetString(name)) > 63)
+            return TpError(&p->c,"VALIDATION","CTE name exceeds 63 bytes");
+        Tcl_Obj *key=cteKey(p,name), *previous=NULL;
+        Tcl_DictObjGet(NULL,scope->names,key,&previous);
+        if (previous) return TpError(&p->c,"VALIDATION","duplicate CTE name");
+        Tcl_DictObjPut(NULL,scope->names,key,TpInt(&p->c,i));
+    }
+    ADD(scope->recursive ? "WITH RECURSIVE " : "WITH ");
+    for (TpSize i=0; i<count; i++) {
+        if (i) ADD(", ");
+        TRY(identifier(p,TpGet(&p->c,items[i],"name")));
+        Tcl_Obj *columns=TpGet(&p->c,items[i],"columns");
+        TpSize declared=-1;
+        if (columns) {
+            Tcl_Obj **names;
+            TRY(Tcl_ListObjGetElements(p->c.interp,columns,&declared,&names));
+            if (!declared) return TpError(&p->c,"VALIDATION","empty CTE column list");
+            Tcl_Obj *seen=TpDict(&p->c);
+            ADD(" (");
+            for (TpSize j=0; j<declared; j++) {
+                Tcl_Obj *key=cteKey(p,names[j]), *previous=NULL;
+                Tcl_DictObjGet(NULL,seen,key,&previous);
+                if (previous) return TpError(&p->c,"VALIDATION","duplicate CTE column");
+                Tcl_DictObjPut(NULL,seen,key,names[j]);
+                if (j) ADD(", ");
+                TRY(identifier(p,names[j]));
+            }
+            ADD(")");
+        }
+        Tcl_Obj *query=required(p,items[i],"query");
+        if (!query) return TCL_ERROR;
+        ADD(" AS (");
+        ProjectionWidth width;
+        scope->bodyDepth=p->queryDepth+1;
+        scope->selfUsed=0;
+        /* The defining SELECT cannot correlate to the FROM of its consumer. */
+        QueryScope *consumer=p->scope;
+        p->scope=NULL;
+        int code=statement(p,query,0,&width);
+        p->scope=consumer;
+        TRY(code);
+        if (declared >= 0 && width.count >= 0 && declared != width.count)
+            return TpError(&p->c,"VALIDATION","CTE column list does not match projection width");
+        ADD(")");
+        scope->visible++;
+    }
+    scope->bodyDepth=0;
+    ADD(" ");
+    return TCL_OK;
+}
+
+static int selectStatement(Compiler *p,Tcl_Obj *d,int ensureWhere,ProjectionWidth *width) {
+    Tcl_Obj *operands=TpGet(&p->c,d,"union"), *definitions=TpGet(&p->c,d,"with");
+    TRY(keys(p,d,operands ? "version kind union with recursive order_by limit offset"
+        : "version kind table columns where joins group_by having order_by limit offset distinct with recursive"));
+    Tcl_Obj *recursive=TpGet(&p->c,d,"recursive");
+    CteScope scope={0};
+    if (recursive) {
+        if (!definitions) return TpError(&p->c,"VALIDATION","recursive requires WITH");
+        TRY(Tcl_GetBooleanFromObj(p->c.interp,recursive,&scope.recursive));
+    }
+    scope.outer=p->ctes;
+    int code=TCL_OK;
+    if (definitions) {
+        p->ctes=&scope;
+        code=cteDefinitions(p,&scope,definitions);
+    }
+    p->scope->ctes=p->ctes;
+    if (code == TCL_OK) code=operands ? compoundSelect(p,operands,ensureWhere,width)
+                                     : simpleSelect(p,d,ensureWhere,width);
+    if (code == TCL_OK) code=clause(p,d,"order_by"," ORDER BY ",", ",ORDERING,0);
+    if (code == TCL_OK) code=pagination(p,d);
+    p->ctes=scope.outer;
+    return code;
+}
+
+static int statementBody(Compiler *p,Tcl_Obj *d,int ensureWhere,ProjectionWidth *width) {
+    Tcl_Obj *version=required(p,d,"version"), *kind=required(p,d,"kind");
+    if(!version || !kind) return TCL_ERROR;
     int ver; TRY(Tcl_GetIntFromObj(p->c.interp,version,&ver));
     if(ver!=1) return TpError(&p->c,"VALIDATION","unsupported statement version");
     const char *k=Tcl_GetString(kind);
     if(!strcmp(k,"select")) {
-        TRY(keys(p,d,"version kind table columns where joins group_by having order_by limit offset distinct"));
-        ADD("SELECT "); Tcl_Obj *distinct=TpGet(&p->c,d,"distinct");
-        if(distinct) { int b; TRY(Tcl_GetBooleanFromObj(p->c.interp,distinct,&b)); if(b) ADD("DISTINCT "); }
-        TRY(clause(p,d,"columns","",", ",PROJECTION|STAR,1));
-        ADD(" FROM "); TRY(table(p,source,1));
-        Tcl_Obj *joins=TpGet(&p->c,d,"joins");
-        if(joins) {
-            TpSize n; Tcl_Obj **v; TRY(Tcl_ListObjGetElements(p->c.interp,joins,&n,&v));
-            for(TpSize i=0;i<n;i++) {
-                TRY(keys(p,v[i],"type table on"));
-                Tcl_Obj *t=required(p,v[i],"type"), *src=required(p,v[i],"table"), *on=required(p,v[i],"on");
-                if(!t || !src || !on) return TCL_ERROR;
-                if(!strcmp(Tcl_GetString(t),"inner")) ADD(" INNER JOIN ");
-                else if(!strcmp(Tcl_GetString(t),"left")) ADD(" LEFT JOIN ");
-                else return TpError(&p->c,"VALIDATION","unsupported join type");
-                TRY(table(p,src,1)); ADD(" ON "); TRY(expression(p,on,0));
-            }
-        }
-        /* SQLite needs a WHERE to distinguish UPSERT from a join condition. */
-        if (ensureWhere) {
-            Tcl_Obj *where = TpGet(&p->c,d,"where");
-            TpSize count = 0;
-            if (where) TRY(Tcl_ListObjLength(p->c.interp,where,&count));
-            if (!count) ADD(" WHERE 1");
-        }
-        TRY(clause(p,d,"where"," WHERE "," AND ",0,0));
-        TRY(clause(p,d,"group_by"," GROUP BY ",", ",0,0));
-        TRY(clause(p,d,"having"," HAVING "," AND ",0,0));
-        TRY(clause(p,d,"order_by"," ORDER BY ",", ",ORDERING,0));
-        return pagination(p,d);
+        ProjectionWidth ignored;
+        return selectStatement(p,d,ensureWhere,width ? width : &ignored);
     }
+    if (width) return TpError(&p->c,"VALIDATION","expected a SELECT statement");
+    Tcl_Obj *source=required(p,d,"table");
+    if (!source) return TCL_ERROR;
     int insert=!strcmp(k,"insert"), update=!strcmp(k,"update"), del=!strcmp(k,"delete");
     if(!insert && !update && !del) return TpError(&p->c,"VALIDATION","unknown statement kind");
     TRY(keys(p,d,insert?"version kind table values returning on_conflict insert_select":update?"version kind table values where returning":"version kind table where returning"));
-    ADD(insert?"INSERT INTO ":update?"UPDATE ":"DELETE FROM "); TRY(table(p,source,0));
+    ADD(insert?"INSERT INTO ":update?"UPDATE ":"DELETE FROM "); TRY(table(p,source,WRITE_TABLE));
     p->writeTarget = TpGet(&p->c, source, "name");
     Tcl_Obj *from = TpGet(&p->c,d,"insert_select");
     if (from) {
@@ -771,10 +989,13 @@ static int statementBody(Compiler *p,Tcl_Obj *d,int ensureWhere) {
     return clause(p,d,"returning"," RETURNING ",", ",PROJECTION|STAR,0);
 }
 
-static int statement(Compiler *p,Tcl_Obj *d,int ensureWhere) {
-    QueryScope scope = {d, p->scope};
+static int statement(Compiler *p,Tcl_Obj *d,int ensureWhere,ProjectionWidth *width) {
+    if (p->queryDepth >= 100) return TpError(&p->c,"VALIDATION","query nesting exceeds 100 levels");
+    p->queryDepth++;
+    QueryScope scope = {d, p->ctes, p->scope};
     p->scope = &scope;
-    int code = statementBody(p,d,ensureWhere);
+    int code = statementBody(p,d,ensureWhere,width);
+    p->queryDepth--;
     p->scope = scope.outer;
     return code;
 }
@@ -805,7 +1026,7 @@ int TpCompileCmd(ClientData unused,Tcl_Interp *interp,int objc,Tcl_Obj *const ob
     if(strcmp(p.dialect,"sqlite") && strcmp(p.dialect,"postgresql") && strcmp(p.dialect,"mysql")) {
         TpError(&p.c,"DIALECT","dialect must be sqlite, postgresql, or mysql"); goto done;
     }
-    if(statement(&p,objv[1],0)!=TCL_OK) goto done;
+    if(statement(&p,objv[1],0,NULL)!=TCL_OK) goto done;
     /* Catch misspelled bindings; explicit NULL must not also have a value. */
     Tcl_Obj *sets[]={p.bindings,p.nullNames};
     for(int i=0;i<2;i++) {
