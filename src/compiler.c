@@ -545,13 +545,19 @@ static int exprBody(Compiler *p,Tcl_Obj *d,int flags) {
         ADD("("); TRY(expression(p,l,0)); ADD(" "); ADD(binary[i+1]); ADD(" ");
         TRY(expression(p,r,0)); ADD(")"); return TCL_OK;
     }
-    if(!strcmp(node,"and") || !strcmp(node,"or")) {
+    if(!strcmp(node,"and") || !strcmp(node,"or") || !strcmp(node,"coalesce")) {
         TRY(keys(p,d,"node items"));
         o=required(p,d,"items"); if(!o) return TCL_ERROR;
         TpSize n; Tcl_Obj **v; TRY(Tcl_ListObjGetElements(p->c.interp,o,&n,&v));
+        int coalesce=!strcmp(node,"coalesce");
+        if(coalesce && n<2) return TpError(&p->c,"VALIDATION","COALESCE requires at least two expressions");
         if(!n) return TpError(&p->c,"VALIDATION","and/or require at least one expression");
-        ADD("(");
-        for(TpSize i=0;i<n;i++) { if(i) ADD(!strcmp(node,"and")?" AND ":" OR "); TRY(expression(p,v[i],0)); }
+        const char *separator=coalesce?", ":(!strcmp(node,"and")?" AND ":" OR ");
+        ADD(coalesce?"COALESCE(":"(");
+        for(TpSize i=0;i<n;i++) {
+            if(i) ADD(separator);
+            TRY(expression(p,v[i],0));
+        }
         ADD(")"); return TCL_OK;
     }
     if(!strcmp(node,"in") || !strcmp(node,"not_in")) {

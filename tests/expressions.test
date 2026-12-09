@@ -152,7 +152,11 @@ foreach {name expression} {
     unsupported-not {a NOT = 1}
     unsupported-is {active IS TRUE}
     unsupported-between {age BETWEEN 18 AND 30}
-    unsupported-function {COALESCE(name, 'unknown')}
+    unsupported-function {ABS(age)}
+    coalesce-empty {COALESCE()}
+    coalesce-one {COALESCE(age)}
+    coalesce-trailing-comma {COALESCE(age, 0,)}
+    coalesce-star {COALESCE(*, 0)}
     empty-function {COUNT()}
     multi-argument-function {SUM(a, b)}
     distinct-function {COUNT(DISTINCT a)}
@@ -269,6 +273,22 @@ foreach {name script} {
         catch $script
     } -result 1
 }
+
+test expr-coalesce {COALESCE accepts expressions, named parameters and bound defaults in argument order} -body {
+    set node [db_expr {Coalesce(NULL, COALESCE(:name, 'Anonymous'), 'Guest')}]
+    set built [db_coalesce [db_null] [db_coalesce [db_param name] [db_value Anonymous -type text]] [db_value Guest -type text]]
+    set result [list [expr {$node eq $built}]]
+    foreach dialect {sqlite postgresql mysql} {
+        set q [db_compile [db_select users -columns [list $node]] -dialect $dialect -params {name Pat}]
+        lappend result [string match {SELECT COALESCE(NULL, COALESCE(:p1, :p2), :p3) FROM *} [dict get $q sql]] [dict get $q params]
+    }
+    return $result
+} -result {1 1 {p1 Pat p2 Anonymous p3 Guest} 1 {p1 Pat p2 Anonymous p3 Guest} 1 {p1 Pat p2 Anonymous p3 Guest}}
+
+test expr-coalesce-arity {builder and compiler check the minimum number of arguments} -body {
+    set invalid [dict create node coalesce items [list [db_null]]]
+    list [catch {db_coalesce [db_null]}] [catch {db_compile [db_select users -columns [list $invalid]]}]
+} -result {1 1}
 
 test expr-match {MATCH, NOT MATCH and MATCH_SCORE build the same nodes as the public constructors} -body {
     set field [db_col search -table p]

@@ -106,8 +106,13 @@ static int build(TpContext *c, const char *cmd, int objc, Tcl_Obj *const v[], Tc
     } else if (!strcmp(cmd,"in") || !strcmp(cmd,"not_in")) {
         ARGS(3,3,"expression expressionList"); d=TpNode(c,cmd);
         TpPut(c,d,"expr",v[1]); TpPut(c,d,"items",v[2]);
-    } else if (!strcmp(cmd,"and") || !strcmp(cmd,"or")) {
-        ARGS(2,INT_MAX,"expression ?expression ...?"); d=TpNode(c,cmd);
+    } else if (contains("and or coalesce",cmd)) {
+        if (!strcmp(cmd,"coalesce")) {
+            ARGS(3,INT_MAX,"expression expression ?expression ...?");
+        } else {
+            ARGS(2,INT_MAX,"expression ?expression ...?");
+        }
+        d=TpNode(c,cmd);
         TpPut(c,d,"items",TpOwn(c,Tcl_NewListObj(objc-1,v+1)));
     } else if (contains("not is_null is_not_null asc desc sum avg min max",cmd)) {
         ARGS(2,2,"expression"); d=TpNode(c,cmd); TpPut(c,d,"expr",v[1]);

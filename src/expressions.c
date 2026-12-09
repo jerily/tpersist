@@ -228,13 +228,26 @@ static Tcl_Obj *primary(Parser *p) {
                 else if(equals(name,"AVG")) kind="avg";
                 else if(equals(name,"MIN")) kind="min";
                 else if(equals(name,"MAX")) kind="max";
+                else if(equals(name,"COALESCE")) kind="coalesce";
                 else if(equals(name,"MATCH_SCORE")) kind="match_score";
             }
             if(!kind) { failAt(p,start,"unsupported expression function"); return NULL; }
             if(!next(p) || !enter(p)) return NULL;
             Tcl_Obj *arg=parseOr(p), *node=NULL;
             if(!arg) return NULL;
-            if(!strcmp(kind,"match_score")) {
+            if(!strcmp(kind,"coalesce")) {
+                if(p->token!=',') { failAt(p,p->start,"COALESCE requires at least two expressions"); return NULL; }
+                Tcl_Obj *items=TpList(p->c);
+                Tcl_ListObjAppendElement(NULL,items,arg);
+                while(p->token==',') {
+                    if(!next(p)) return NULL;
+                    Tcl_Obj *item=parseOr(p);
+                    if(!item) return NULL;
+                    Tcl_ListObjAppendElement(NULL,items,item);
+                }
+                node=TpNode(p->c,kind);
+                TpPut(p->c,node,"items",items);
+            } else if(!strcmp(kind,"match_score")) {
                 if(p->token!=',') { failAt(p,p->start,"MATCH_SCORE requires a field and query"); return NULL; }
                 if(!next(p)) return NULL;
                 Tcl_Obj *query=parseOr(p); if(!query) return NULL;
