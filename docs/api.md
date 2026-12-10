@@ -494,7 +494,17 @@ column and literals can be used as operands. MySQL enforcement requires 8.0.16+.
 
 Other optional fields are `primary_key`, `not_null`, `unique`, `auto_increment`,
 `default`, `length`, `precision`, and `scale`. Flags are booleans. VARCHAR requires
-a positive `length`. DECIMAL accepts precision 1–65 and a scale no greater than
+a `length` of 1–16,383 characters. A row containing several large columns can
+also reach MySQL's row-size limit. TEXT holds up to 65,535 UTF-8 bytes. SQLite
+databases using these TEXT declarations must use UTF-8 encoding.
+
+Use VARCHAR for indexed strings. Each ordinary index, primary key, unique key
+and foreign key has a 3,072-byte budget across its columns, based on InnoDB
+with 16 KiB pages and four bytes per VARCHAR character. Smaller InnoDB pages
+impose smaller limits. Unbounded binary columns are also ineligible as keys.
+Full-text declarations accept both TEXT and VARCHAR.
+
+DECIMAL accepts precision 1–65 and a scale no greater than
 precision. Defaults must be literal `db_value` or `db_null` expressions; binary
 defaults and arbitrary default SQL are not supported. Defaults are compiled as
 escaped SQL literals because DDL cannot generally bind them.
@@ -564,4 +574,4 @@ exports schemas and rows. `db_import_jsonl` accepts the same arguments, creates
 missing tables from the archived JSON schemas, and restores into empty tables.
 Both return row counts and also accept `-deadline` and `-max_bytes`.
 See [JSONL backups](jsonl.md) for the format, transaction guarantees and supported
-SQLite/PostgreSQL schema features.
+SQLite, PostgreSQL, and MySQL schema features.

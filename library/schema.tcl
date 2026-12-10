@@ -42,6 +42,76 @@ proc ::tpersist::_columnList {columns available dialect} {
     return [join $result {, }]
 }
 
+# InnoDB DYNAMIC, 16 KiB pages, utf8mb4. The budget covers the whole key.
+proc ::tpersist::_validateKey {names columns} {
+    _columnList $names $columns sqlite
+    set bytes 0
+    foreach name $names {
+        set spec [dict get $columns $name]
+        set type [dict get $spec type]
+        switch -- $type {
+            text { _fail SCHEMA "indexed text column $name requires varchar with an explicit length" }
+            binary - blob { _fail SCHEMA "unbounded binary column $name cannot be indexed portably" }
+            varchar { incr bytes [expr {4 * [dict get $spec length]}] }
+            decimal {
+                set precision 10; set scale 0
+                if {[dict exists $spec precision]} {set precision [dict get $spec precision]}
+                if {[dict exists $spec scale]} {set scale [dict get $spec scale]}
+                foreach digits [list [expr {$precision - $scale}] $scale] {
+                    incr bytes [expr {4 * ($digits / 9) + [lindex {0 1 1 2 2 3 3 4 4} [expr {$digits % 9}]]}]
+                }
+            }
+            default { incr bytes [dict get {integer 4 bigint 8 boolean 1 real 4 double 8 date 3 timestamp 4} $type] }
+        }
+    }
+    if {$bytes > 3072} { _fail SCHEMA "index on ($names) needs $bytes bytes; the portable limit is 3072" }
+}
+
+# SQLite stores the bytes of a text-to-blob cast in the database encoding.
+proc ::tpersist::_requireUtf8 {handle table} {
+    set needed 0
+    dict for {name spec} [dict get $table columns] {
+        if {[dict get $spec type] eq "text"} {set needed 1; break}
+    }
+    if {!$needed} return
+    set schema main
+    if {[dict exists $table schema]} {set schema [dict get $table schema]}
+    set row [lindex [_raw $handle "PRAGMA [_quote $schema sqlite].encoding"] 0]
+    if {[dict get $row encoding] ne "UTF-8"} {_fail SCHEMA "portable string columns require a UTF-8 SQLite database"}
+}
+
+proc ::tpersist::_stringCheck {name spec dialect} {
+    set column [_quote $name $dialect]
+    switch -- [list $dialect [dict get $spec type]] {
+        {sqlite text} {return "(length(CAST($column AS BLOB)) <= 65535)"}
+        {postgresql text} {return "(octet_length(convert_to($column, 'UTF8')) <= 65535)"}
+        {sqlite varchar} {
+            # SQLite length() stops at U+0000. PostgreSQL rejects it in varchar.
+            return "(instr($column, char(0)) = 0 AND length($column) <= [dict get $spec length])"
+        }
+    }
+    return {}
+}
+
+# Count Unicode scalar values consistently on Tcl 8.6 and 9.
+proc ::tpersist::_validateStringValue {spec value field errorCode} {
+    switch -- [dict get $spec type] {
+        text {
+            if {[string length [encoding convertto utf-8 $value]] > 65535} {
+                _fail $errorCode "$field exceeds 65535 UTF-8 bytes"
+            }
+        }
+        varchar {
+            set limit [dict get $spec length]
+            if {[string first \x00 $value] >= 0} {_fail $errorCode "$field contains NUL in varchar"}
+            if {[string length $value] > $limit &&
+                [regexp -all {[\x00-\x7f\xc0-\xff]} [encoding convertto utf-8 $value]] > $limit} {
+                _fail $errorCode "$field exceeds varchar($limit)"
+            }
+        }
+    }
+}
+
 # Check column types, defaults, and table constraints.
 proc ::tpersist::_validateTable {definition} {
     _fields $definition {version kind name schema columns primary_key unique foreign_keys virtual}
@@ -73,6 +143,9 @@ proc ::tpersist::_validateTable {definition} {
         if {$type eq "varchar" && (![dict exists $spec length] || [dict get $spec length] < 1)} {
             _fail VALIDATION "varchar requires a positive length"
         }
+        if {$type eq "varchar" && [dict get $spec length] > 16383} {
+            _fail SCHEMA "varchar length exceeds the utf8mb4 limit of 16383 characters"
+        }
         if {[dict exists $spec length] && $type ne "varchar"} { _fail VALIDATION "length is only valid for varchar" }
         if {([dict exists $spec precision] || [dict exists $spec scale]) && $type ne "decimal"} {
             _fail VALIDATION "precision and scale are only valid for decimal"
@@ -102,13 +175,20 @@ proc ::tpersist::_validateTable {definition} {
             if {[_flag [dict get $columns $name] auto_increment]} { _fail VALIDATION "composite primary keys cannot use auto_increment" }
         }
     }
+    if {[llength $pk]} {_validateKey $pk $columns}
+    dict for {name spec} $columns {
+        if {[_flag $spec unique]} {_validateKey [list $name] $columns}
+        if {[dict exists $spec default value]} {
+            _validateStringValue $spec [dict get $spec default value] "default on $name" SCHEMA
+        }
+    }
     if {[dict exists $definition unique]} {
-        foreach names [dict get $definition unique] { _columnList $names $columns sqlite }
+        foreach names [dict get $definition unique] {_validateKey $names $columns}
     }
     if {[dict exists $definition foreign_keys]} {
         foreach fk [dict get $definition foreign_keys] {
             _fields $fk {columns table referenced_columns on_delete on_update}
-            _columnList [dict get $fk columns] $columns sqlite
+            _validateKey [dict get $fk columns] $columns
             _columnList [dict get $fk referenced_columns] {} sqlite
             if {[llength [dict get $fk columns]] != [llength [dict get $fk referenced_columns]]} {
                 _fail VALIDATION "foreign key column counts must match"
@@ -232,7 +312,13 @@ proc ::tpersist::_checkOperand {node column dialect} {
             }
             return [_quote $column $dialect]
         }
-        value - null {return [_defaultSql $node $dialect]}
+        value - null {
+            set literal [_defaultSql $node $dialect]
+            if {$dialect eq "mysql" && [string match X'* $literal]} {
+                return "_utf8mb4 $literal"
+            }
+            return $literal
+        }
         default {_fail VALIDATION "expected a column or literal in check expression"}
     }
 }
@@ -271,6 +357,7 @@ proc ::tpersist::_columnSql {name spec dialect} {
     set type [dict get $spec type]
     switch -- $type {
         binary - blob { set sqlType [expr {$dialect eq "postgresql" ? "BYTEA" : "BLOB"}] }
+        real { set sqlType [expr {$dialect eq "mysql" ? "FLOAT" : "REAL"}] }
         double { set sqlType [expr {$dialect eq "mysql" ? "DOUBLE" : "DOUBLE PRECISION"}] }
         varchar { set sqlType "VARCHAR([dict get $spec length])" }
         decimal {
@@ -295,8 +382,14 @@ proc ::tpersist::_columnSql {name spec dialect} {
         }
     }
     if {[_flag $spec not_null]} { append sql { NOT NULL} }
-    if {[_flag $spec unique]} { append sql { UNIQUE} }
-    if {[dict exists $spec default]} { append sql " DEFAULT [_defaultSql [dict get $spec default] $dialect]" }
+    if {[_flag $spec unique] && $dialect ne "mysql"} { append sql { UNIQUE} }
+    if {[dict exists $spec default]} {
+        set value [_defaultSql [dict get $spec default] $dialect]
+        if {$dialect eq "mysql" && $type eq "text" && $value ne "NULL"} {set value "($value)"}
+        append sql " DEFAULT $value"
+    }
+    set limit [_stringCheck $name $spec $dialect]
+    if {$limit ne {}} {append sql " CHECK $limit"}
     if {[dict exists $spec check]} {
         if {$dialect eq "mysql" && [_flag $spec auto_increment]} {
             _fail UNSUPPORTED "MySQL does not allow a check on an auto-increment column"
@@ -326,14 +419,25 @@ proc ::tpersist::_createTableSql {definition dialect ifNotExists} {
         set inline [expr {$dialect eq "sqlite" && [llength $pk] == 1 && [_flag [dict get $definition columns [lindex $pk 0]] auto_increment]}]
         if {!$inline} { lappend pieces "PRIMARY KEY ([_columnList $pk [dict get $definition columns] $dialect])" }
     }
-    if {[dict exists $definition unique]} {
-        foreach names [dict get $definition unique] {
-            lappend pieces "UNIQUE ([_columnList $names [dict get $definition columns] $dialect])"
+    set unique {}
+    if {$dialect eq "mysql"} {
+        dict for {name spec} [dict get $definition columns] {
+            if {[_flag $spec unique]} {lappend unique [list $name]}
         }
     }
+    if {[dict exists $definition unique]} {lappend unique {*}[dict get $definition unique]}
+    set number 0
+    foreach names $unique {
+        set key UNIQUE
+        if {$dialect eq "mysql"} {append key " KEY __tpersist_u_[incr number]"}
+        lappend pieces "$key ([_columnList $names [dict get $definition columns] $dialect])"
+    }
     if {[dict exists $definition foreign_keys]} {
+        set number 0
         foreach fk [dict get $definition foreign_keys] {
-            set sql "FOREIGN KEY ([_columnList [dict get $fk columns] {} $dialect]) REFERENCES [_tableName [dict get $fk table] $dialect] ([_columnList [dict get $fk referenced_columns] {} $dialect])"
+            set key "FOREIGN KEY"
+            if {$dialect eq "mysql"} {append key " __tpersist_fk_[incr number]"}
+            set sql "$key ([_columnList [dict get $fk columns] {} $dialect]) REFERENCES [_tableName [dict get $fk table] $dialect] ([_columnList [dict get $fk referenced_columns] {} $dialect])"
             foreach action {on_delete on_update} {
                 if {[dict exists $fk $action]} {
                     set value [dict get $fk $action]
@@ -348,7 +452,7 @@ proc ::tpersist::_createTableSql {definition dialect ifNotExists} {
     if {$ifNotExists} { append sql {IF NOT EXISTS } }
     append sql [_tableName $definition $dialect] " (" [join $pieces {, }] ")"
     if {$dialect eq "mysql"} {
-        append sql { ENGINE=InnoDB}
+        append sql { ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 ROW_FORMAT=DYNAMIC}
     }
     return $sql
 }
@@ -389,6 +493,7 @@ proc ::tpersist::db_create_table {handle definition args} {
     set dialect [db_dialect $handle]
     set definition [_prefixedDefinition $definition $dialect $prefix]
     set sql [_createTableSql $definition $dialect $flag]
+    if {$dialect eq "sqlite"} {_requireUtf8 $handle $definition}
     if {[dict exists $definition virtual] && [dict size [dict get $definition virtual]]} {
         set plan [_ftsPlan $handle $definition 0]
         _ftsTransaction $handle {
@@ -441,12 +546,24 @@ proc ::tpersist::db_create_index {handle name table columns args} {
     set prefix [_takePrefix args]
     set name [_prefixName $dialect $prefix $name]
     set table [_prefixedTable $table $dialect $prefix]
-    _ddl $handle [_createIndexSql $name $table $columns $dialect {*}$args]
+    set sql [_createIndexSql $name $table $columns $dialect {*}$args]
+    set metadata [_schemaTableColumns $handle $table $dialect 1]
+    set specs {}
+    set keys {}
+    foreach column $columns {
+        set key [_schemaColumnKey $column $dialect]
+        if {![dict exists $metadata types $key]} {_fail SCHEMA "unknown index column: $column"}
+        dict set specs $key [_nativeKeySpec [dict get $metadata types $key] $dialect]
+        lappend keys $key
+    }
+    _validateKey $keys $specs
+    _ddl $handle $sql
 }
 
 # Compile index SQL for execution or preflight validation.
 proc ::tpersist::_createIndexSql {name table columns dialect args} {
     if {[string match -nocase __tpfts_* $name]} {_fail VALIDATION "reserved full-text index name: $name"}
+    if {[regexp -nocase {^__tpersist_(fk|u)_[0-9]+$} $name]} {_fail VALIDATION "reserved constraint index name: $name"}
     if {[llength $args] % 2} { _fail ARGS "index options must be name/value pairs" }
     set flags {unique 0 if_not_exists 0 descending {}}
     foreach {key value} $args {

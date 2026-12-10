@@ -54,6 +54,25 @@ proc ::tpersist::_jsonlReady {handle} {
     if {[dict get [_connection $handle] transaction]} {_fail TRANSACTION "JSONL export/import requires no active transaction"}
 }
 
+# TIMESTAMP values must travel in the same time zone on both ends. Preserve a
+# literal zero in AUTO_INCREMENT columns and restore the caller's session.
+proc ::tpersist::_mysqlArchiveSession {handle} {
+    foreach row [_raw $handle {SHOW SESSION VARIABLES WHERE Variable_name IN ('time_zone','sql_mode','foreign_key_checks','unique_checks')}] {
+        dict set vars [dict get $row Variable_name] [dict get $row Value]
+    }
+    set saved [dict create zone [dict get $vars time_zone] mode [dict get $vars sql_mode] \
+        fk [expr {[dict get $vars foreign_key_checks] eq "ON"}] uk [expr {[dict get $vars unique_checks] eq "ON"}]]
+    set modes [split [dict get $saved mode] ,]
+    if {"NO_AUTO_VALUE_ON_ZERO" ni $modes} {lappend modes NO_AUTO_VALUE_ON_ZERO}
+    _raw $handle {SET SESSION time_zone='+00:00', SESSION sql_mode=:mode, SESSION foreign_key_checks=1, SESSION unique_checks=1} [dict create mode [join $modes ,]]
+    return $saved
+}
+
+proc ::tpersist::_mysqlRestoreSession {handle saved} {
+    _raw $handle {SET SESSION time_zone=:zone, SESSION sql_mode=:mode,
+        SESSION foreign_key_checks=CAST(:fk AS UNSIGNED), SESSION unique_checks=CAST(:uk AS UNSIGNED)} $saved
+}
+
 # Export an atomic file from one consistent snapshot. Failed exports never
 # replace a previous backup. PostgreSQL cursors avoid buffering entire tables.
 proc ::tpersist::db_export_jsonl {handle path args} {
@@ -64,6 +83,10 @@ proc ::tpersist::db_export_jsonl {handle path args} {
     set channel {}; set temporary {}
     try {
         _jsonlCheck $options
+        if {$dialect eq "mysql"} {
+            set saved [_mysqlArchiveSession $handle]
+            _raw $handle {SET TRANSACTION ISOLATION LEVEL REPEATABLE READ}
+        }
         db_begin $handle
         if {$dialect eq "postgresql"} {_raw $handle {SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY}}
         set tables [db_tables $handle -schema $schema]
@@ -71,6 +94,10 @@ proc ::tpersist::db_export_jsonl {handle path args} {
         set snapshots {}; set byName {}
         foreach name $tables {
             _jsonlCheck $options
+            if {$dialect eq "mysql"} {
+                # Hold a metadata lock through the final row of the snapshot.
+                _raw $handle "SELECT 1 FROM [_tableName [db_table $name -schema $schema] mysql] LIMIT 0"
+            }
             set snapshot [_backupTable $handle $schema $name]
             dict set byName $name $snapshot
             lappend snapshots $snapshot
@@ -127,7 +154,17 @@ proc ::tpersist::db_export_jsonl {handle path args} {
     } finally {
         if {$channel ne {}} {catch {close $channel}}
         if {$temporary ne {}} {file delete -force $temporary}
+        if {[info exists saved]} {_mysqlRestoreSession $handle $saved}
     }
+}
+
+proc ::tpersist::_jsonlScalar {spec value field} {
+    if {[dict get $spec type] eq "boolean"} {
+        if {![string is boolean -strict $value]} {_fail JSON "invalid boolean in $field"}
+        return [expr {$value ? 1 : 0}]
+    }
+    _validateStringValue $spec $value $field LIMIT
+    return $value
 }
 
 # Numbers are strings to preserve all 64-bit integers and decimal digits through
@@ -136,7 +173,7 @@ proc ::tpersist::_jsonlRow {channel table columns row} {
     set values {}
     dict for {name spec} $columns {
         if {![dict exists $row $name]} {dict set values $name {N null}; continue}
-        set value [dict get $row $name]
+        set value [_jsonlScalar $spec [dict get $row $name] $table.$name]
         if {[dict get $spec type] in {binary blob}} {set value [binary encode base64 -maxlen 0 $value]}
         if {[dict get $spec type] ni {binary blob} && [string first \x00 $value] >= 0} {
             dict set values $name [list M [dict create utf8 [list S [binary encode base64 -maxlen 0 [encoding convertto utf-8 $value]]]]]
@@ -170,6 +207,7 @@ proc ::tpersist::db_import_jsonl {handle path args} {
     set schema [_backupSchema $handle [dict get $options schema]]
     set dialect [db_dialect $handle]
     set channel {}; set statements {}
+    set createdTables {}; set createdIndexes {}
     try {
         _jsonlCheck $options $path
         set channel [open $path rb]
@@ -184,9 +222,19 @@ proc ::tpersist::db_import_jsonl {handle path args} {
         set allNames [lmap definition $definitions {dict get $definition name}]
         set selected $allNames
         if {[dict exists $options tables]} {set selected [_backupNames $allNames [dict get $options tables]]}
-        db_begin $handle
+        if {$dialect eq "mysql"} {
+            set saved [_mysqlArchiveSession $handle]
+            set lockName [dict get [lindex [_raw $handle {SELECT SHA2(CONCAT('tpersist-import:',:schema),256) AS name} [dict create schema $schema]] 0] name]
+            if {![dict get [lindex [_raw $handle {SELECT GET_LOCK(:name,0) AS ok} [dict create name $lockName]] 0] ok]} {
+                _fail TRANSACTION "another MySQL restore is active for $schema"
+            }
+            set locked 1
+            set hadCatalog [_ftsHasCatalog $handle [db_table __tpfts_catalog -schema $schema]]
+        } else {db_begin $handle}
         set available [db_tables $handle -schema $schema]
         set existingIndexes {}
+        set indexesByTable {}
+        foreach index [dict get $document indexes] {dict lappend indexesByTable [dict get $index table name] $index}
         set byName {}; set counts {}; set imported {}; set targets {}
         foreach definition $definitions {
             set name [dict get $definition name]
@@ -201,7 +249,7 @@ proc ::tpersist::db_import_jsonl {handle path args} {
                 set fks {}
                 foreach fk [dict get $target foreign_keys] {
                     # SQLite REFERENCES always resolves within the table's schema.
-                    if {$dialect eq "postgresql"} {dict set fk table [db_table [dict get [_tableParts [dict get $fk table]] name] -schema $schema]}
+                    if {$dialect ne "sqlite"} {dict set fk table [db_table [dict get [_tableParts [dict get $fk table]] name] -schema $schema]}
                     lappend fks $fk
                 }
                 dict set target foreign_keys $fks
@@ -209,6 +257,7 @@ proc ::tpersist::db_import_jsonl {handle path args} {
             dict set targets $name $target
             if {$name ni $available} {
                 db_create_table $handle [dict remove $target virtual]
+                if {$dialect eq "mysql"} {lappend createdTables $target}
             } else {
                 if {$dialect eq "postgresql"} {_raw $handle "LOCK TABLE [_tableName $target $dialect] IN ACCESS EXCLUSIVE MODE"}
                 set live [_backupTable $handle $schema $name]
@@ -222,12 +271,26 @@ proc ::tpersist::db_import_jsonl {handle path args} {
                         }
                     }
                 }
+                if {$dialect eq "mysql" && [dict exists $definition virtual] &&
+                    (![dict exists $liveTable virtual] || [dict get $definition virtual] ne [dict get $liveTable virtual])} {
+                    _fail SCHEMA "existing MySQL full-text fields must match the archive: $name"
+                }
                 foreach index [dict get $liveDoc indexes] {
                     if {$index ni [dict get $document indexes]} {_fail SCHEMA "existing index does not match archived schema: [dict get $index name]"}
                     lappend existingIndexes [dict get $index name]
                 }
             }
             if {[llength [_raw $handle "SELECT 1 FROM [_tableName $target $dialect] LIMIT 1"]]} {_fail VALIDATION "import requires empty tables: $name"}
+            # A later foreign key can reference a named unique index on this table.
+            if {[dict exists $indexesByTable $name]} {
+                foreach index [dict get $indexesByTable $name] {
+                    set ix [dict get $index name]
+                    if {$ix in $existingIndexes} continue
+                    db_create_index $handle $ix $target [dict get $index columns] -unique [dict get $index unique] -descending [dict get $index descending]
+                    if {$dialect eq "mysql" && $name in $available} {lappend createdIndexes [list $target $ix]}
+                }
+            }
+            if {$dialect eq "mysql" && $name ni $available && [dict exists $target virtual]} {_ftsApply $handle $target 0}
             set names {}; set binds {}; set i 0
             dict for {column spec} [dict get $definition columns] {
                 lappend names [_quote $column $dialect]
@@ -240,6 +303,16 @@ proc ::tpersist::db_import_jsonl {handle path args} {
             dict for {column spec} [dict get $definition columns] {
                 incr i
                 if {[dict get $spec type] in {binary blob}} {$statement paramtype p$i varbinary}
+            }
+        }
+        if {$dialect eq "mysql"} {
+            # Finish all implicitly committing DDL before the data transaction.
+            _raw $handle {SET TRANSACTION ISOLATION LEVEL REPEATABLE READ}
+            db_begin $handle
+            dict for {name target} $targets {
+                if {[llength [_raw $handle "SELECT 1 FROM [_tableName $target mysql] LIMIT 1 FOR UPDATE"]]} {
+                    _fail VALIDATION "import requires empty tables: $name"
+                }
             }
         }
         set complete 0
@@ -280,7 +353,11 @@ proc ::tpersist::db_import_jsonl {handle path args} {
                         if {[binary encode base64 -maxlen 0 $decoded] ne $value} {_fail JSON "noncanonical base64 in JSONL row"}
                         set value $decoded
                     }
-                    dict set params p$i $value
+                    if {$dialect eq "postgresql" && $name in $selected && [dict get $spec type] ni {binary blob} &&
+                        [string first \x00 $value] >= 0} {_fail UNSUPPORTED "PostgreSQL cannot store NUL in $name.$column"}
+                    if {$dialect eq "mysql" && $name in $selected && [dict get $spec type] eq "timestamp" &&
+                        [regexp {\.[0-9]*[1-9]} $value]} {_fail LIMIT "MySQL timestamp in $name.$column requires whole seconds"}
+                    dict set params p$i [_jsonlScalar $spec $value $name.$column]
                 }
                 if {$name in $selected} {
                     set rs [[dict get $statements $name] execute $params]
@@ -296,13 +373,10 @@ proc ::tpersist::db_import_jsonl {handle path args} {
         set channel {}
         foreach statement [dict values $statements] {$statement close}
         set statements {}
-        foreach index [dict get $document indexes] {
-            set name [dict get [_tableParts [dict get $index table]] name]
-            if {$name ni $selected || [dict get $index name] in $existingIndexes} continue
-            db_create_index $handle [dict get $index name] [dict get $targets $name] [dict get $index columns] -unique [dict get $index unique] -descending [dict get $index descending]
-        }
-        dict for {name target} $targets {
-            if {[dict exists $target virtual]} {_ftsApply $handle $target 0}
+        if {$dialect ne "mysql"} {
+            dict for {name target} $targets {
+                if {[dict exists $target virtual]} {_ftsApply $handle $target 0}
+            }
         }
         if {$dialect eq "postgresql"} {
             dict for {name target} $targets {
@@ -320,12 +394,29 @@ proc ::tpersist::db_import_jsonl {handle path args} {
             }
         }
         _jsonlCheck $options
+        # A lost COMMIT response has an unknown outcome. Never issue destructive
+        # cleanup after this point, even if a driver reports a connection error.
+        set committing 1
         db_commit $handle
         return $imported
     } on error {message opts} {
         catch {db_rollback $handle}
+        if {$dialect eq "mysql" && [info exists locked] && ![info exists committing]} {
+            foreach target [lreverse $createdTables] {db_drop_table $handle $target}
+            foreach item [lreverse $createdIndexes] {
+                lassign $item target ix
+                _ddl $handle "DROP INDEX [_quote $ix mysql] ON [_tableName $target mysql]"
+            }
+            set cat [db_table __tpfts_catalog -schema $schema]
+            if {[info exists hadCatalog] && !$hadCatalog && [_ftsHasCatalog $handle $cat] &&
+                ![llength [_raw $handle "SELECT 1 FROM [_tableName $cat mysql] LIMIT 1"]]} {
+                _ddl $handle "DROP TABLE [_tableName $cat mysql]"
+            }
+        }
         return -options $opts $message
     } finally {
+        if {[info exists locked]} {_raw $handle {SELECT RELEASE_LOCK(:name)} [dict create name $lockName]}
+        if {[info exists saved]} {_mysqlRestoreSession $handle $saved}
         foreach statement [dict values $statements] {catch {$statement close}}
         if {$channel ne {}} {catch {close $channel}}
     }

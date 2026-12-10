@@ -14,7 +14,7 @@ proc fresh {{autobegin 1}} {
     set db [db_connect -database :memory: -autobegin $autobegin]
     db_create_table $db [db_define_table users {
         id {type integer primary_key 1 auto_increment 1}
-        name {type text unique 1 not_null 1}
+        name {type varchar length 128 unique 1 not_null 1}
         age {type integer}
         note {type text}
         payload {type binary}

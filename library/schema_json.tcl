@@ -192,7 +192,7 @@ proc ::tpersist::_schemaFromNode {root} {
             if {[dict exists $seenIndexes $key]} { _fail SCHEMA "duplicate index: $indexName" }
             dict set seenIndexes $key 1
             set names [_schemaNames [dict get $index columns] $path.indexes.columns]
-            _columnList $names $columns sqlite
+            _validateKey $names $columns
             set unique 0; set descending {}
             if {[dict exists $index unique]} { set unique [_schemaNode [dict get $index unique] boolean $path.indexes.unique] }
             if {[dict exists $index descending]} { set descending [_schemaNames [dict get $index descending] $path.indexes.descending] }
@@ -231,7 +231,7 @@ proc ::tpersist::_schemaMysqlIndexExists {handle index} {
 }
 
 # Read columns in the table's creation schema without triggering autobegin.
-proc ::tpersist::_schemaTableColumns {handle definition dialect} {
+proc ::tpersist::_schemaTableColumns {handle definition dialect {resolveVisible 0}} {
     set table [_tableParts $definition]
     set params [dict create table_name [dict get $table name]]
     switch -- $dialect {
@@ -240,7 +240,11 @@ proc ::tpersist::_schemaTableColumns {handle definition dialect} {
             if {[dict exists $table schema]} { set schema [dict get $table schema] }
             dict set table schema $schema
             dict set params schema_name $schema
-            set sql {SELECT name FROM pragma_table_xinfo(:table_name, :schema_name)}
+            set sql {SELECT name, type AS native_type FROM pragma_table_xinfo(:table_name, :schema_name)}
+            if {$resolveVisible && ![dict exists [_tableParts $definition] schema]} {
+                set sql {SELECT name, type AS native_type FROM pragma_table_xinfo(:table_name)}
+                dict unset params schema_name
+            }
         }
         postgresql {
             set schema {current_schema()}
@@ -249,7 +253,9 @@ proc ::tpersist::_schemaTableColumns {handle definition dialect} {
                 dict set params schema_name [dict get $table schema]
             }
             # A left join also recognizes PostgreSQL tables with no columns.
-            set sql "SELECT a.attname AS name, n.nspname AS schema_name FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped WHERE n.nspname = $schema AND c.relname = :table_name"
+            set filter "n.nspname = $schema"
+            if {$resolveVisible && ![dict exists $table schema]} {set filter {pg_catalog.pg_table_is_visible(c.oid)}}
+            set sql "SELECT a.attname AS name, format_type(a.atttypid,a.atttypmod) AS native_type, n.nspname AS schema_name FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped WHERE $filter AND c.relname = :table_name"
         }
         mysql {
             set schema {DATABASE()}
@@ -257,17 +263,21 @@ proc ::tpersist::_schemaTableColumns {handle definition dialect} {
                 set schema :schema_name
                 dict set params schema_name [dict get $table schema]
             }
-            set sql "SELECT column_name AS name, table_schema AS schema_name FROM information_schema.columns WHERE table_schema = $schema AND table_name = :table_name"
+            set sql "SELECT column_name AS name, column_type AS native_type, table_schema AS schema_name FROM information_schema.columns WHERE table_schema = $schema AND table_name = :table_name"
         }
     }
     set rows [_raw $handle $sql $params]
     if {![llength $rows]} { return {} }
     if {$dialect ne "sqlite"} { dict set table schema [dict get [lindex $rows 0] schema_name] }
-    set columns {}
+    set columns {}; set types {}
     foreach row $rows {
-        if {[dict exists $row name]} { lappend columns [dict get $row name] }
+        if {[dict exists $row name]} {
+            set name [dict get $row name]
+            lappend columns $name
+            dict set types [_schemaColumnKey $name $dialect] [dict get $row native_type]
+        }
     }
-    return [dict create table $table columns $columns]
+    return [dict create table $table columns $columns types $types]
 }
 
 # Respect PostgreSQL case sensitivity and SQLite/MySQL ASCII name folding.
@@ -340,6 +350,9 @@ proc ::tpersist::db_apply_schema {handle filename args} {
             set plan [_ftsPlan $handle $definition $additive]
             if {[llength $plan] || [dict exists $definition virtual]} {lappend searchPlans $definition $plan}
         }
+    }
+    if {$dialect eq "sqlite"} {
+        foreach definition [dict get $document tables] {_requireUtf8 $handle $definition}
     }
     foreach definition [dict get $document tables] { _ddl $handle [_createTableSql $definition $dialect 1] }
     foreach sql $additions { _ddl $handle $sql }
