@@ -92,6 +92,7 @@ proc ::tpersist::_connect {dialect adapter options autobegin} {
             mysql {
                 # TDBC can negotiate the three-byte "utf8" character set.
                 $command evaldirect {SET NAMES utf8mb4}
+                $command evaldirect {SET SESSION sql_mode=CONCAT_WS(',',NULLIF(@@session.sql_mode,''),'STRICT_ALL_TABLES')}
             }
             sqlite {
                 # REPLACE must run the deletion trigger for the displaced row.

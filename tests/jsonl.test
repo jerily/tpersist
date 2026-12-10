@@ -7,21 +7,25 @@ namespace import ::tpersist::db_*
 ::tcltest::testConstraint jsonlSqlite [expr {![catch {package require tpersist-sqlite}]}]
 ::tcltest::testConstraint jsonlPostgres [info exists ::env(TPERSIST_TEST_POSTGRESQL)]
 
+::tcltest::testConstraint jsonlMysql [info exists ::env(TPERSIST_TEST_MYSQL)]
+
 proc jsonlSetup {dialect} {
     set options {-database :memory:}
-    if {$dialect eq "postgresql"} {set options $::env(TPERSIST_TEST_POSTGRESQL)}
+    if {$dialect ne "sqlite"} {set options $::env(TPERSIST_TEST_[string toupper $dialect])}
     set source [db_connect -dialect $dialect -autobegin false {*}$options]
     set target [db_connect -dialect $dialect -autobegin false {*}$options]
-    if {$dialect eq "postgresql"} {
+    if {$dialect ne "sqlite"} {
         foreach {db suffix} [list $source source $target target] {
             set schema jsonl_[pid]_$suffix
             ::tpersist::_raw $db "CREATE SCHEMA $schema"
-            ::tpersist::_raw $db "SET search_path TO $schema"
+            if {$dialect eq "mysql"} {
+                [dict get [::tpersist::_connection $db] command] evaldirect "USE $schema"
+            } else {::tpersist::_raw $db "SET search_path TO $schema"}
         }
     }
     db_create_table $source [db_define_table {z parent} {
         id {type integer primary_key 1 auto_increment 1}
-        label {type text not_null 1}
+        label {type varchar length 128 not_null 1}
         big {type bigint}
         payload {type binary}
         missing {type text}
@@ -31,10 +35,10 @@ proc jsonlSetup {dialect} {
     db_create_table $source [db_define_table child {parent {type integer} label {type text}} -foreign_keys {{columns parent table {z parent} referenced_columns id on_delete cascade}}]
     db_create_table $source [db_define_table empty {value {type text}}]
     set label "quotes \" newline\nλ 日本語"
-    # Older Tcl 8.6 PostgreSQL drivers send surrogate UTF-8 to libpq and reject
+    # Older Tcl 8.6 PostgreSQL and MySQL drivers send surrogate UTF-8 and reject
     # supplementary characters before export. Keep that coverage on SQLite and
     # Tcl 9, while exercising BMP Unicode with every driver used by CI.
-    if {$dialect ne "postgresql" || [package vcompare [package provide Tcl] 9] >= 0} {
+    if {$dialect eq "sqlite" || [package vcompare [package provide Tcl] 9] >= 0} {
         append label " 😀"
     }
     db_execute $source [db_values [db_insert {z parent}] [dict create \
@@ -50,6 +54,7 @@ proc jsonlCleanup {source target dialect} {
     foreach {db suffix} [list $source source $target target] {
         catch {db_rollback $db}
         if {$dialect eq "postgresql"} {::tpersist::_raw $db "DROP SCHEMA jsonl_[pid]_$suffix CASCADE"}
+        if {$dialect eq "mysql"} {::tpersist::_raw $db "DROP DATABASE jsonl_[pid]_$suffix"}
         db_disconnect $db
     }
     foreach file {jsonl-backup.jsonl jsonl-backup.jsonl.gz jsonl-bad.jsonl jsonl-bad.jsonl.gz} {::tcltest::removeFile $file}
@@ -69,7 +74,7 @@ proc jsonlWrite {path text} {
     } finally {close $ch}
 }
 
-foreach {dialect constraint} {sqlite jsonlSqlite postgresql jsonlPostgres} {
+foreach {dialect constraint} {sqlite jsonlSqlite postgresql jsonlPostgres mysql jsonlMysql} {
     test jsonl-roundtrip-$dialect {Live schemas, indexes, FK order, nulls, exact integers, Unicode, blobs and cursor pages restore to an unprovisioned database} -constraints $constraint -setup {
         lassign [jsonlSetup $dialect] source target
         set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl.gz]
@@ -171,17 +176,18 @@ test jsonl-record-limit-sqlite {An exact 1 MiB row round-trips through gzip and 
     set target [db_connect -database :memory: -autobegin false]
     set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl.gz]
     set bad [file join $::tcltest::temporaryDirectory jsonl-bad.jsonl.gz]
-    db_create_table $source [db_define_table app {v {type text}}]
-    set overhead [string length {{"table":"app","values":{"v":""}}}]
-    set value [string repeat x [expr {1048576 - $overhead}]]
-    foreach v [list small $value] {db_execute $source [db_values [db_insert app] [dict create v $v]]}
+    db_create_table $source [db_define_table app {v {type text} w {type binary}}]
+    set blob [binary format a750000 x]
+    set overhead [string length {{"table":"app","values":{"v":"","w":""}}}]
+    set value [string repeat x [expr {1048576 - 1000000 - $overhead}]]
+    foreach v [list small $value] {db_execute $source [db_values [db_insert app] [dict create v [db_value $v] w [db_value $blob -type binary]] -expressions]}
 } -body {
     db_export_jsonl $source $path
     set archive [jsonlRead $path]
     set imported [db_import_jsonl $target $path]
     db_drop_table $target app
 
-    db_execute $source [db_values [db_insert app] [dict create v ${value}x]]
+    db_execute $source [db_values [db_insert app] [dict create v [db_value ${value}x] w [db_value $blob -type binary]] -expressions]
     catch {db_export_jsonl $source $path} message exportError
     jsonlWrite $bad [string map [list $value ${value}x] $archive]
     catch {db_import_jsonl $target $bad} message importError
@@ -197,14 +203,74 @@ test jsonl-catalog-sqlite {System tables, views, virtual and shadow tables are e
     db_tables $db
 } -cleanup {db_disconnect $db} -result app
 
-test jsonl-unsupported-sqlite {Unrepresentable schema features fail instead of silently dropping constraints} -constraints jsonlSqlite -setup {
+test jsonl-checks-sqlite {Export column and table CHECKs without treating quoted text or comments as DDL} -constraints jsonlSqlite -setup {
+    set source [db_connect -database :memory: -autobegin false]
+    set target [db_connect -database :memory: -autobegin false]
+    set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
+    ::tpersist::_raw $source {CREATE TABLE app (
+        "Active" INTEGER CHECK (active IN (0, /* ) CHECK ( */ 1)),
+        "role""name" TEXT DEFAULT 'CHECK (x)' CHECK ("role""name" <> 'can''t) CHECK ('),
+        "check" INTEGER, -- unmatched ' and a fake CHECK (
+        CONSTRAINT valid_range CHECK ([check] >= 1 AND [check] <= 4))}
+    ::tpersist::_raw $source {INSERT INTO app VALUES (0, 'member', 4)}
+} -body {
+    db_export_jsonl $source $path
+    set counts [db_import_jsonl $target $path]
+    set violations {}
+    foreach values {{2, NULL, NULL} {NULL, 'can''t) CHECK (', NULL} {NULL, NULL, 5}} {
+        lappend violations [catch {::tpersist::_raw $target "INSERT INTO app VALUES ($values)"}]
+    }
+    ::tpersist::_raw $target {INSERT INTO app DEFAULT VALUES}
+    list $counts $violations
+} -cleanup {jsonlCleanup $source $target sqlite} -result {{app 1} {1 1 1}}
+
+test jsonl-unsupported-sqlite {Unrepresentable checks fail without dropping or weakening constraints} -constraints jsonlSqlite -setup {
     set db [db_connect -database :memory: -autobegin false]
     set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
 } -body {
-    ::tpersist::_raw $db {CREATE TABLE app (id INTEGER CHECK (id > 0))}
-    catch {db_export_jsonl $db $path} message options
-    list [dict get $options -errorcode] [file exists $path]
-} -cleanup {db_disconnect $db; ::tcltest::removeFile jsonl-backup.jsonl} -result {{TPERSIST UNSUPPORTED} 0}
+    set errors {}
+    foreach clauses {{CHECK (id > other)} {CHECK (abs(id) > 0)} {CHECK (id > 0) CHECK (id < 3)} {CHECK (+id > '0')}} {
+        ::tpersist::_raw $db "CREATE TABLE app (id INTEGER, other INTEGER $clauses)"
+        catch {db_export_jsonl $db $path} message options
+        lappend errors [dict get $options -errorcode]
+        ::tpersist::_raw $db {DROP TABLE app}
+    }
+    list [lsort -unique $errors] [file exists $path]
+} -cleanup {db_disconnect $db; ::tcltest::removeFile jsonl-backup.jsonl} -result {{{TPERSIST UNSUPPORTED}} 0}
+
+test jsonl-checks-postgresql {Round-trip PostgreSQL membership, text literals and range checks} -constraints jsonlPostgres -setup {
+    lassign [jsonlSetup postgresql] source target
+    set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
+    ::tpersist::_raw $source {CREATE TABLE flags (
+        active integer CHECK (active IN (0, 1)),
+        role text CHECK (role NOT IN ('owner', 'can''t = ANY (ARRAY[])::text')),
+        priority integer CHECK (priority >= 1 AND priority <= 4))}
+    ::tpersist::_raw $source {INSERT INTO flags VALUES (1, 'member', 4)}
+} -body {
+    db_export_jsonl $source $path -tables flags
+    set counts [db_import_jsonl $target $path]
+    ::tpersist::_raw $target {INSERT INTO flags DEFAULT VALUES}
+    set violations {}
+    foreach values {{2, NULL, NULL} {NULL, 'can''t = ANY (ARRAY[])::text', NULL} {NULL, NULL, 5}} {
+        catch {::tpersist::_raw $target "INSERT INTO flags VALUES ($values)"} message options
+        lappend violations [expr {23514 in [dict get $options -errorcode]}]
+    }
+    list $counts $violations
+} -cleanup {jsonlCleanup $source $target postgresql} -result {{flags 1} {1 1 1}}
+
+test jsonl-unsupported-checks-postgresql {Unrepresentable PostgreSQL checks still fail export} -constraints jsonlPostgres -setup {
+    lassign [jsonlSetup postgresql] source target
+    set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
+} -body {
+    set errors {}
+    foreach check {{length(label) > 0} {id < other} {false}} {
+        ::tpersist::_raw $source "CREATE TABLE flags (id integer, other integer, label text, CHECK ($check))"
+        catch {db_export_jsonl $source $path -tables flags} message options
+        lappend errors [dict get $options -errorcode]
+        ::tpersist::_raw $source {DROP TABLE flags}
+    }
+    list [lsort -unique $errors] [file exists $path]
+} -cleanup {jsonlCleanup $source $target postgresql} -result {{{TPERSIST UNSUPPORTED}} 0}
 
 test jsonl-truncated-gzip-sqlite {A missing gzip trailer fails even when all JSONL records decompressed successfully} -constraints jsonlSqlite -setup {
     lassign [jsonlSetup sqlite] source target
@@ -234,23 +300,25 @@ test jsonl-existing-index-sqlite {A colliding index name cannot silently discard
     lassign [jsonlSetup sqlite] source target
     set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
 } -body {
-    db_create_table $target [db_define_table other {value {type text}}]
+    db_create_table $target [db_define_table other {value {type varchar length 64}}]
     db_create_index $target {label index} other value
     db_export_jsonl $source $path
     list [catch {db_import_jsonl $target $path}] [db_tables $target]
 } -cleanup {jsonlCleanup $source $target sqlite} -result {1 other}
 
-test jsonl-existing-empty-sqlite {Matching existing empty tables can be restored with archived indexes} -constraints jsonlSqlite -setup {
-    lassign [jsonlSetup sqlite] source target
-    set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
-} -body {
-    db_export_jsonl $source $path
-    db_import_jsonl $target $path
-    db_execute $target [db_delete child]
-    db_execute $target [db_delete {z parent}]
-    set counts [db_import_jsonl $target $path]
-    list [dict get $counts child] [dict get $counts {z parent}]
-} -cleanup {jsonlCleanup $source $target sqlite} -result {600 2}
+foreach {dialect constraint} {sqlite jsonlSqlite mysql jsonlMysql} {
+    test jsonl-existing-empty-$dialect {Matching existing empty tables can be restored with archived indexes} -constraints $constraint -setup {
+        lassign [jsonlSetup $dialect] source target
+        set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
+    } -body {
+        db_export_jsonl $source $path
+        db_import_jsonl $target $path
+        db_execute $target [db_delete child]
+        db_execute $target [db_delete {z parent}]
+        set counts [db_import_jsonl $target $path]
+        list [dict get $counts child] [dict get $counts {z parent}]
+    } -cleanup {jsonlCleanup $source $target $dialect} -result {600 2}
+}
 
 test jsonl-schema-selection-sqlite {Missing schemas and explicit system-table selections fail; an empty selection is valid} -constraints jsonlSqlite -setup {
     lassign [jsonlSetup sqlite] source target
@@ -263,33 +331,37 @@ test jsonl-schema-selection-sqlite {Missing schemas and explicit system-table se
     list $bad $system $exported $imported [db_tables $target]
 } -cleanup {jsonlCleanup $source $target sqlite} -result {1 1 {} {} {}}
 
-test jsonl-snapshot-postgresql {Concurrent committed writes cannot enter a later table in the export snapshot} -constraints jsonlPostgres -setup {
-    lassign [jsonlSetup postgresql] source target
-    set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
-    set concurrent [db_connect -dialect postgresql -autobegin false {*}$::env(TPERSIST_TEST_POSTGRESQL)]
-    ::tpersist::_raw $concurrent "SET search_path TO jsonl_[pid]_source"
-    rename ::tpersist::_jsonlWrite ::tpersist::_jsonlWriteOriginal
-    set ::jsonlConcurrent $concurrent
-    set ::jsonlWrote 0
-    proc ::tpersist::_jsonlWrite {channel record} {
-        if {!$::jsonlWrote && [dict exists $record table]} {
-            set ::jsonlWrote 1
-            db_execute $::jsonlConcurrent [db_values [db_insert child] {parent 42 label concurrent}]
+foreach {dialect constraint} {postgresql jsonlPostgres mysql jsonlMysql} {
+    test jsonl-snapshot-$dialect {Concurrent committed writes cannot enter a later table in the export snapshot} -constraints $constraint -setup {
+        lassign [jsonlSetup $dialect] source target
+        set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
+        set concurrent [db_connect -dialect $dialect -autobegin false {*}$::env(TPERSIST_TEST_[string toupper $dialect])]
+        if {$dialect eq "mysql"} {
+            [dict get [::tpersist::_connection $concurrent] command] evaldirect "USE jsonl_[pid]_source"
+        } else {::tpersist::_raw $concurrent "SET search_path TO jsonl_[pid]_source"}
+        rename ::tpersist::_jsonlWrite ::tpersist::_jsonlWriteOriginal
+        set ::jsonlConcurrent $concurrent
+        set ::jsonlWrote 0
+        proc ::tpersist::_jsonlWrite {channel record} {
+            if {!$::jsonlWrote && [dict exists $record table]} {
+                set ::jsonlWrote 1
+                db_execute $::jsonlConcurrent [db_values [db_insert child] {parent 42 label concurrent}]
+            }
+            _jsonlWriteOriginal $channel $record
         }
-        _jsonlWriteOriginal $channel $record
-    }
-} -body {
-    db_export_jsonl $source $path
-    list [dict get [db_import_jsonl $target $path] child] $::jsonlWrote
-} -cleanup {
-    rename ::tpersist::_jsonlWrite {}
-    rename ::tpersist::_jsonlWriteOriginal ::tpersist::_jsonlWrite
-    db_disconnect $concurrent
-    unset ::jsonlConcurrent ::jsonlWrote
-    jsonlCleanup $source $target postgresql
-} -result {600 1}
+    } -body {
+        db_export_jsonl $source $path
+        list [dict get [db_import_jsonl $target $path] child] $::jsonlWrote
+    } -cleanup {
+        rename ::tpersist::_jsonlWrite {}
+        rename ::tpersist::_jsonlWriteOriginal ::tpersist::_jsonlWrite
+        db_disconnect $concurrent
+        unset ::jsonlConcurrent ::jsonlWrote
+        jsonlCleanup $source $target $dialect
+    } -result {600 1}
+}
 
-foreach {dialect constraint} {sqlite jsonlSqlite postgresql jsonlPostgres} {
+foreach {dialect constraint} {sqlite jsonlSqlite postgresql jsonlPostgres mysql jsonlMysql} {
     test jsonl-fulltext-$dialect {Archive logical search fields and recreate them from UTF-8 rows} -constraints $constraint -setup {
         lassign [jsonlSetup $dialect] source target
         set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
@@ -307,6 +379,98 @@ foreach {dialect constraint} {sqlite jsonlSqlite postgresql jsonlPostgres} {
         set result [db_execute $target $query -params {q Αθήνα h printemps}]
         list $exported $imported [expr {[string first __tpfts_ $archive] < 0}] [dict get $result rows]
     } -cleanup {jsonlCleanup $source $target $dialect} -result {{notes 1} {notes 1} 1 {{doc_no 71}}}
+}
+
+test jsonl-portable-checks {PostgreSQL to MySQL and back, directly and through SQLite} -constraints {jsonlSqlite jsonlPostgres jsonlMysql} -setup {
+    lassign [jsonlSetup postgresql] pg restored
+    lassign [jsonlSetup mysql] unused my
+    set lite [db_connect -database :memory: -autobegin false]
+    set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl.gz]
+    set label "l'été"
+    set definition [db_define_table rules [dict create \
+        id {type integer primary_key 1 auto_increment 1} \
+        flag {type integer check {flag IN (0,1)}} \
+        label {type varchar length 32 check {label IN ('normal','l''été','a\b')}} \
+        enabled {type boolean default {node value type boolean value 1}} \
+        counter {type bigint} amount {type decimal precision 18 scale 4} \
+        fraction {type real} ratio {type double} happened {type date} payload {type binary} \
+        moment {type timestamp default {node value type timestamp value {2026-03-01 05:34:12}}} \
+        note [dict create type text check {note <> ''} default [db_value $label -type text]]]]
+    db_create_table $pg $definition
+    db_create_index $pg rules_label rules {label flag} -descending flag
+    db_create_index $pg label rules {label} -unique true
+    db_execute $pg [db_values [db_insert rules] [dict create flag [db_value 1] label [db_value $label] \
+        counter [db_value 9007199254740993 -type bigint] amount [db_value 12345.6250 -type decimal] \
+        fraction [db_value 0.125 -type real] ratio [db_value -0.75 -type double] \
+        happened [db_value 2026-03-01 -type date] payload [db_value [binary decode hex 00ff01] -type binary]] -expressions]
+    db_execute $pg [db_values [db_insert rules] {flag 0 label {a\b}}]
+} -body {
+    set results {}
+    set query [db_order_by [db_select rules] -expr {id ASC}]
+    set expected [dict get [db_execute $pg $query] rows]
+    foreach source [list $pg $my $my $lite] target [list $my $restored $lite $restored] {
+        if {$source eq $lite} {db_drop_table $restored rules}
+        db_export_jsonl $source $path -tables rules
+        set counts [db_import_jsonl $target $path]
+        set invalid {}
+        foreach fields {{flag 2} {label outside} {note {}}} {
+            # Use a distinct, valid label so the unique index cannot mask a lost check.
+            lappend invalid [catch {db_execute $target [db_values [db_insert rules] [dict merge {label normal} $fields]]}]
+        }
+        set index [lindex [dict get [::tjson::json_to_simple [lindex [split [jsonlRead $path] \n] 0]] schema tables] 0]
+        set indexes {}
+        foreach entry [dict get $index indexes] {
+            dict set indexes [dict get $entry name] [list [dict get $entry unique] [dict get $entry descending]]
+        }
+        lappend results [list $counts $invalid [dict get $indexes label] [dict get $indexes rules_label]]
+        if {$target eq $restored && [dict get [db_execute $target $query] rows] ne $expected} {
+            error "restored PostgreSQL row differs from the original"
+        }
+    }
+    set results
+} -cleanup {
+    db_disconnect $lite
+    jsonlCleanup $pg $restored postgresql
+    jsonlCleanup $unused $my mysql
+} -result [lrepeat 4 {{rules 2} {1 1 1} {1 {}} {0 flag}}]
+
+test jsonl-unsupported-mysql {A backup preserves its previous file when a MySQL constraint or index is unrepresentable} -constraints jsonlMysql -setup {
+    lassign [jsonlSetup mysql] source target
+    set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
+    jsonlWrite $path original
+} -body {
+    set errors {}
+    foreach definition {
+        {a INTEGER, b INTEGER, CHECK (a > b)}
+        {a INTEGER, CHECK (a > 0) NOT ENFORCED}
+        {a INTEGER, CHECK (a > 0), CHECK (a < 9)}
+        {a VARCHAR(20), KEY partial_key (a(4))}
+        {a VARCHAR(20) COLLATE utf8mb4_bin}
+    } {
+        ::tpersist::_raw $source "CREATE TABLE invalid ($definition) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        catch {db_export_jsonl $source $path -tables invalid} message opts
+        lappend errors [dict get $opts -errorcode]
+        db_drop_table $source invalid
+    }
+    list [lsort -unique $errors] [jsonlRead $path]
+} -cleanup {jsonlCleanup $source $target mysql} -result {{{TPERSIST UNSUPPORTED}} original}
+
+foreach {dialect constraint} {sqlite jsonlSqlite postgresql jsonlPostgres mysql jsonlMysql} {
+    test jsonl-string-limits-$dialect {UTF-8 byte limit and composite key budget are enforced at the database and DDL entry points} -constraints $constraint -setup {
+        lassign [jsonlSetup $dialect] db other
+        db_create_table $db [db_define_table limits {
+            id {type integer} value {type text} code {type varchar length 767} wide {type varchar length 768}
+        }]
+    } -body {
+        set exact "[string repeat é 32767]a"
+        db_execute $db [db_values [db_insert limits] [dict create value $exact]]
+        set tooLarge [catch {::tpersist::_raw $db {UPDATE limits SET value=:value} [dict create value ${exact}a]} msg opts]
+        set intact [expr {[dict get [lindex [::tpersist::_raw $db {SELECT value FROM limits}] 0] value] eq $exact}]
+        db_create_index $db fits limits {code id}
+        set over [catch {db_create_index $db too_wide limits {wide id}} msg keyError]
+        set textKey [catch {db_create_index $db text_key limits value} msg textError]
+        list $tooLarge $intact $over [dict get $keyError -errorcode] $textKey [dict get $textError -errorcode]
+    } -cleanup {jsonlCleanup $db $other $dialect} -result {1 1 1 {TPERSIST SCHEMA} 1 {TPERSIST SCHEMA}}
 }
 
 foreach proc {jsonlSetup jsonlCleanup jsonlRead jsonlWrite} {rename $proc {}}

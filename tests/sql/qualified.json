@@ -6,7 +6,7 @@
       "schema": "extra",
       "columns": {
         "x\";DROP": {
-          "type": "text"
+          "type": "varchar", "length": 80
         }
       },
       "indexes": [

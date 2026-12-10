@@ -15,7 +15,7 @@ namespace eval ::fake {
 oo::class create ::fake::Connection {
     method prepare {sql} {
         lappend ::fake::calls [list prepare $sql]
-        ::fake::Statement new
+        ::fake::Statement new $sql
     }
     method begintransaction {} { lappend ::fake::calls begin }
     method commit {} { lappend ::fake::calls commit }
@@ -23,19 +23,29 @@ oo::class create ::fake::Connection {
     method close {} { my destroy }
 }
 oo::class create ::fake::Statement {
-    constructor {} { incr ::fake::alive }
+    variable query
+    constructor {sql} {set query $sql; incr ::fake::alive}
     destructor { incr ::fake::alive -1 }
     method paramtype {name type} { lappend ::fake::calls [list type $name $type] }
     method execute {dictionary} {
         lappend ::fake::calls [list execute $dictionary]
         if {$::fake::fail} { return -code error -errorcode {TDBC GENERAL_ERROR HY000 FAKE 1} failed }
-        ::fake::Result new
+        ::fake::Result new $query
     }
     method close {} { my destroy }
 }
 oo::class create ::fake::Result {
     variable rows
-    constructor {} { incr ::fake::alive; set rows $::fake::rows }
+    constructor {query} {
+        incr ::fake::alive
+        set rows $::fake::rows
+        if {[string match {PRAGMA *.encoding} $query]} {set rows {{encoding UTF-8}}}
+        if {[string match {* AS native_type*} $query] && [info exists ::fake::indexColumns]} {
+            if {![info exists ::fake::afterCreate] || [lsearch -glob $::fake::calls {prepare *CREATE TABLE*}] >= 0} {
+                set rows [lmap name $::fake::indexColumns {dict create name $name native_type integer schema_name app}]
+            }
+        }
+    }
     method nextdict {var} {
         upvar 1 $var row
         if {![llength $rows]} {return 0}
@@ -46,13 +56,14 @@ oo::class create ::fake::Result {
     destructor { incr ::fake::alive -1 }
     method columns {} { return name }
     method rowcount {} { return 1 }
-    method allrows {args} { return $::fake::rows }
+    method allrows {args} { return $rows }
     method close {} { my destroy }
 }
 # Register a test double for the selected database dialect.
 proc fakeConnect {dialect} {
     set ::fake::calls {}
     set ::fake::fail 0
+    unset -nocomplain ::fake::indexColumns ::fake::afterCreate
     set ::fake::rows {{name Alice}}
     dict set ::tpersist::connections fake [dict create command [::fake::Connection new] \
         dialect $dialect autobegin 1 transaction 0 savepoints {}]
@@ -144,8 +155,9 @@ foreach {dialect expected} {
     test adapter-index-order-$dialect {descending index columns preserve ascending tie-break columns} -setup {
         set db [fakeConnect $dialect]
     } -body {
+        set ::fake::indexColumns {domain published_at path}
         db_create_index $db posts_date posts {domain published_at path} -descending published_at
-        lindex $::fake::calls 0 1
+        lindex $::fake::calls end-1 1
     } -cleanup {db_disconnect $db} -result $expected
 }
 
@@ -163,8 +175,9 @@ test adapter-index-validation {invalid descending columns fail before executing 
 test adapter-index-quoting {quoted index columns remain identifiers when descending} -setup {
     set db [fakeConnect sqlite]
 } -body {
+    set ::fake::indexColumns [list {created "at} id]
     db_create_index $db ix users [list {created "at} id] -descending [list {created "at}]
-    lindex $::fake::calls 0 1
+    lindex $::fake::calls end-1 1
 } -cleanup {db_disconnect $db} -result {CREATE INDEX "ix" ON "users" ("created ""at" DESC, "id")}
 
 foreach dialect {sqlite postgresql mysql} {
@@ -172,6 +185,7 @@ foreach dialect {sqlite postgresql mysql} {
         test adapter-json-schema-$dialect-$exists {apply uses native guards or MySQL catalog checks without autobegin} -setup {
             set db [fakeConnect $dialect]
             set ::fake::rows [expr {$exists ? {{present 1}} : {}}]
+            set ::fake::indexColumns id
             set filename [file join [file dirname [info script]] sql adapter.json]
         } -body {
             db_apply_schema $db $filename
@@ -190,6 +204,7 @@ foreach dialect {sqlite postgresql mysql} {
 
 test adapter-json-mysql-qualified {MySQL catalog checks bind schema, table, and index names as data} -setup {
     set db [fakeConnect mysql]
+    set ::fake::indexColumns id
     set filename [file join [file dirname [info script]] sql adapter-qualified.json]
 } -body {
     db_apply_schema $db $filename
@@ -229,7 +244,7 @@ foreach dialect {sqlite postgresql mysql} {
     foreach exists {0 1} {
         test adapter-json-columns-$dialect-$exists {column additions are planned only for existing tables without autobegin} -setup {
             set db [fakeConnect $dialect]
-            set ::fake::rows [expr {$exists ? {{name id schema_name app}} : {}}]
+            set ::fake::rows [expr {$exists ? {{name id native_type integer schema_name app}} : {}}]
             set filename [file join [file dirname [info script]] sql add-columns.json]
         } -body {
             db_apply_schema $db $filename -additive true
@@ -243,7 +258,9 @@ foreach dialect {sqlite postgresql mysql} {
     }
     test adapter-json-columns-qualified-$dialect {metadata names are bound and ALTER identifiers are separately quoted} -setup {
         set db [fakeConnect $dialect]
-        set ::fake::rows [list [dict create name {x";DROP} schema_name extra]]
+        set ::fake::rows [list [dict create name {x";DROP} native_type varchar(80) schema_name extra]]
+        set ::fake::afterCreate 1
+        set ::fake::indexColumns [list {new"column}]
         set filename [file join [file dirname [info script]] sql add-columns-qualified.json]
     } -body {
         db_apply_schema $db $filename -additive true
@@ -254,9 +271,9 @@ foreach dialect {sqlite postgresql mysql} {
         list [lindex $::fake::calls 1] [lsearch -all -inline -glob $sqls {ALTER TABLE*}]
     } -cleanup {db_disconnect $db} -result [list \
         {execute {table_name {node table name other} schema_name extra}} \
-        [list [expr {$dialect eq "mysql" ? {ALTER TABLE `extra`.`node table name other` ADD COLUMN `new"column` TEXT DEFAULT 'safe''value'} : \
-            ($dialect eq "postgresql" ? {ALTER TABLE "extra"."node table name other" ADD COLUMN "new""column" TEXT DEFAULT E'safe''value'} : \
-            {ALTER TABLE "extra"."node table name other" ADD COLUMN "new""column" TEXT DEFAULT 'safe''value'})}]]]
+        [list [expr {$dialect eq "mysql" ? {ALTER TABLE `extra`.`node table name other` ADD COLUMN `new"column` VARCHAR(80) DEFAULT 'safe''value'} : \
+            ($dialect eq "postgresql" ? {ALTER TABLE "extra"."node table name other" ADD COLUMN "new""column" VARCHAR(80) DEFAULT E'safe''value'} : \
+            {ALTER TABLE "extra"."node table name other" ADD COLUMN "new""column" VARCHAR(80) DEFAULT 'safe''value' CHECK (instr("new""column", char(0)) = 0 AND length("new""column") <= 80)})}]]]
 }
 
 test adapter-json-columns-catalog-error {metadata failures propagate before any DDL and release resources} -setup {

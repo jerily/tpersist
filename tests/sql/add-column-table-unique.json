@@ -12,7 +12,8 @@
           "type": "text"
         },
         "added": {
-          "type": "text"
+          "type": "varchar",
+          "length": 80
         }
       },
       "unique": [

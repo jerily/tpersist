@@ -111,7 +111,8 @@ gets it through the linker flags.
 | `library/schema.tcl` | Table metadata, DDL compilation, schema commands |
 | `library/schema_json.tcl` | JSON schema validation and additive application via tjson |
 | `library/catalog.tcl` | Application table discovery and live portable schema snapshots |
-| `library/jsonl.tcl` | Streaming JSONL schema/data export and transactional import |
+| `library/catalog_mysql.tcl` | MySQL catalog types, constraints, and indexes for JSONL snapshots |
+| `library/jsonl.tcl` | JSONL export, schema restoration, and transactional row import |
 | `library/oo.tcl` | Separate optional TclOO convenience package |
 | `tests/` | Compiler, schema, protocol, SQLite and optional server integration tests |
 

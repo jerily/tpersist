@@ -66,7 +66,16 @@ satisfy a check with SQL UNKNOWN; use `not_null` to require a value.
 
 SQLite, PostgreSQL and MySQL 8.0.16 or later enforce checks. A check on a newly
 added column is included in its DDL. Changing a check on an existing column
-requires a migration. JSONL export currently excludes tables with checks.
+requires a migration. PostgreSQL, SQLite, and MySQL JSONL exports preserve one
+user-defined check per column when the predicate fits the expression grammar
+above. tpersist recreates its own string-length checks during restore.
+
+Use `text` for up to 65,535 UTF-8 bytes and `varchar` with an explicit character
+length for indexed strings. Primary keys, unique keys, foreign keys, and
+ordinary indexes share a 3,072-byte budget per key. Each `varchar` character
+reserves four bytes, so two `varchar(384)` columns fit together in one key.
+Full-text fields can still index `text`. Existing tables that use `text` in
+ordinary keys require an explicit migration before portable backup.
 
 A foreign key has `columns`, `table`, and `referenced_columns`; optional
 `on_delete` and `on_update` use the existing DDL action names. Its `table` may be

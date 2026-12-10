@@ -22,7 +22,7 @@ test schema-json-read {UTF-8 file compiles to reusable table and index definitio
     set index [lindex [dict get $doc indexes] 0]
     list [dict get $doc version] [db_schema_sql $table] [dict get $index descending] [dict get $index unique]
 } -result [list 1 \
-    {CREATE TABLE "members" ("team_id" INTEGER NOT NULL, "id" INTEGER NOT NULL, "name" VARCHAR(80) DEFAULT 'O''Brien', "active" BOOLEAN DEFAULT TRUE, "note" TEXT DEFAULT NULL, PRIMARY KEY ("team_id", "id"), UNIQUE ("team_id", "name"), FOREIGN KEY ("team_id") REFERENCES "teams" ("id") ON DELETE CASCADE)} id 1]
+    {CREATE TABLE "members" ("team_id" INTEGER NOT NULL, "id" INTEGER NOT NULL, "name" VARCHAR(80) DEFAULT 'O''Brien' CHECK (instr("name", char(0)) = 0 AND length("name") <= 80), "active" BOOLEAN DEFAULT TRUE, "note" TEXT DEFAULT NULL CHECK (length(CAST("note" AS BLOB)) <= 65535), PRIMARY KEY ("team_id", "id"), UNIQUE ("team_id", "name"), FOREIGN KEY ("team_id") REFERENCES "teams" ("id") ON DELETE CASCADE)} id 1]
 
 test schema-json-check-ddl {compile parsed numeric and quoted text predicates in each dialect} -body {
     set def [lindex [dict get [db_read_schema [::schemajson::path checks]] tables] 0]

@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: jerily/tpersist-examples
-          ref: v0.1.8
+          ref: v0.1.9
           path: build-deps/tpersist-examples
       - name: Run examples against this build
         env:
