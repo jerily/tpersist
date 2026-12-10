@@ -79,7 +79,7 @@ MySQL archives read and restore TIMESTAMP values in UTC. MySQL's portable
 TIMESTAMP declaration stores whole seconds. A restore rejects fractional
 seconds that would change the value. Uniqueness and text comparisons use the
 destination database's default collation.
-Some older Tcl 8.6 PostgreSQL drivers reject supplementary Unicode characters;
+Some older Tcl 8.6 PostgreSQL and MySQL drivers reject supplementary Unicode characters;
 use a current Tcl 9/TDBC runtime when restoring data containing those characters.
 
 Import creates missing tables and indexes from the archived schema. It requires
