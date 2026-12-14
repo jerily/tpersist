@@ -362,7 +362,7 @@ foreach {dialect constraint} {postgresql jsonlPostgres mysql jsonlMysql} {
 }
 
 foreach {dialect constraint} {sqlite jsonlSqlite postgresql jsonlPostgres mysql jsonlMysql} {
-    test jsonl-fulltext-$dialect {Archive logical search fields and recreate them from UTF-8 rows} -constraints $constraint -setup {
+    test jsonl-fulltext-$dialect {Preserve full-text search across two consecutive backups and restores} -constraints $constraint -setup {
         lassign [jsonlSetup $dialect] source target
         set path [file join $::tcltest::temporaryDirectory jsonl-backup.jsonl]
         set search [dict create type fulltext document_id doc_no columns {title body}]
@@ -372,13 +372,18 @@ foreach {dialect constraint} {sqlite jsonlSqlite postgresql jsonlPostgres mysql 
         } -virtual [dict create search $search heading [dict replace $search columns title]]]
         db_execute $source [db_values [db_insert notes] {doc_no 71 title printemps body Αθήνα}]
     } -body {
-        set exported [db_export_jsonl $source $path -tables notes]
-        set archive [jsonlRead $path]
-        set imported [db_import_jsonl $target $path]
         set query [db_where [db_select notes -columns doc_no] -expr {search MATCH :q AND heading MATCH :h}]
-        set result [db_execute $target $query -params {q Αθήνα h printemps}]
-        list $exported $imported [expr {[string first __tpfts_ $archive] < 0}] [dict get $result rows]
-    } -cleanup {jsonlCleanup $source $target $dialect} -result {{notes 1} {notes 1} 1 {{doc_no 71}}}
+        set results {}
+        foreach {from to} [list $source $target $target $source] {
+            set exported [db_export_jsonl $from $path -tables notes]
+            set archive [jsonlRead $path]
+            if {$to eq $source} {db_drop_table $to notes}
+            set imported [db_import_jsonl $to $path]
+            set result [db_execute $to $query -params {q Αθήνα h printemps}]
+            lappend results [list $exported $imported [expr {[string first __tpfts_ $archive] < 0}] [dict get $result rows]]
+        }
+        set results
+    } -cleanup {jsonlCleanup $source $target $dialect} -result [lrepeat 2 {{notes 1} {notes 1} 1 {{doc_no 71}}}]
 }
 
 test jsonl-portable-checks {PostgreSQL to MySQL and back, directly and through SQLite} -constraints {jsonlSqlite jsonlPostgres jsonlMysql} -setup {
