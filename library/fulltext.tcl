@@ -194,10 +194,24 @@ proc ::tpersist::_ftsSnapshot {handle table field} {
     return $result
 }
 
+# pg_get_indexdef includes the schema, which can be renamed along with the
+# catalog. The index lookup already scopes the name to that schema. Ignore
+# only the qualifier after ON, keeping the table and entire index definition.
+# Compare in memory so existing catalogs work even on read-only connections.
+proc ::tpersist::_ftsIndexKey {rows} {
+    if {[llength $rows] != 1} {return $rows}
+    set row [lindex $rows 0]
+    if {![dict exists $row definition]} {return $rows}
+    set qualifier {^(CREATE INDEX __tpfts_idx_[0-9a-f]{16} ON )(?:"(?:[^"]|"")+"|[a-z_][a-z0-9_$]*)\.}
+    if {![regsub $qualifier [dict get $row definition] {\1} definition]} {return $rows}
+    return [list [dict replace $row definition $definition]]
+}
+
 proc ::tpersist::_ftsHealthy {field record live} {
     set signature [dict get $record signature]
     dict for {role value} $live {
         if {[dict exists $signature $role] && [dict get $signature $role] ne $value} {
+            if {$role eq "idx" && [_ftsIndexKey [dict get $signature idx]] eq [_ftsIndexKey $value]} continue
             # A MySQL ALTER may have committed before the final catalog update.
             # Accept either the previously recorded native signature or the
             # exact expression and index described by the pending record.

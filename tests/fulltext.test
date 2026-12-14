@@ -158,6 +158,35 @@ foreach dialect {sqlite postgresql mysql} {
     } -cleanup {::fttest::closeDb $db $prefix} -result {1 {{} C} {C {}} {} A E 1 {A C D E}}
 }
 
+test fulltext-postgresql-rename {schema renames preserve search and export but replaced indexes still fail validation} -constraints ft_postgresql -setup {
+    set db [::fttest::openDb postgresql]
+    set prefix [::fttest::prefix]
+    set original [::tpersist::_quote "Old.$prefix" postgresql]
+    set path [file join $::tcltest::temporaryDirectory $prefix.jsonl]
+    ::tpersist::_raw $db "CREATE SCHEMA $original"
+    ::tpersist::_raw $db "SET search_path TO $original"
+    ::fttest::applySchema $db $prefix {title body}
+    ::fttest::seed $db $prefix
+} -body {
+    ::tpersist::_raw $db "ALTER SCHEMA $original RENAME TO $prefix"
+    ::tpersist::_raw $db "SET search_path TO $prefix"
+    ::fttest::applySchema $db $prefix {title body}
+    set table ${prefix}__products
+    set count [dict get [db_export_jsonl $db $path -schema $prefix] $table]
+    set hits [::fttest::hits $db $prefix linen]
+    set index [::tpersist::_ftsName $table search idx]
+    set column [::tpersist::_ftsName $table search column]
+    ::tpersist::_raw $db "DROP INDEX $index"
+    ::tpersist::_raw $db "CREATE INDEX $index ON $table USING gin ($column) WHERE body IS NOT NULL"
+    set rejected [catch {::fttest::applySchema $db $prefix {title body} -additive true} message options]
+    list $count $hits $rejected [dict get $options -errorcode]
+} -cleanup {
+    ::tpersist::_raw $db "DROP SCHEMA IF EXISTS $original CASCADE"
+    ::tpersist::_raw $db "DROP SCHEMA IF EXISTS $prefix CASCADE"
+    db_disconnect $db
+    ::tcltest::removeFile $prefix.jsonl
+} -result {4 A 1 {TPERSIST SCHEMA}}
+
 test fulltext-sqlite-replace {REPLACE removes old terms even when the document ID changes} -constraints ft_sqlite -setup {
     set prefix [::fttest::prefix]
     set db [::fttest::openDb sqlite]
