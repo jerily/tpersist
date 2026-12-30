@@ -225,6 +225,37 @@ test compile-6.2 {repeated decimal parameters share a binding and each occurrenc
         [dict get $null params] [dict get $null required] [dict get $null sql]
 } -result {x {SELECT (CAST(:p1 AS DECIMAL(65,2)) + CAST(:p1 AS DECIMAL(65,2))) FROM `numbers`} {p1 1.25} {} {} {SELECT (CAST(:p1 AS DECIMAL(65,30)) + CAST(:p1 AS DECIMAL(65,30))) FROM `numbers`}}
 
+test insert-rows-1 {bind literals in the first dictionary's column order} -body {
+    set batch [db_insert_rows [db_insert cities] {{code 001 name London} {name {node null} code 002}}]
+    set result {}
+    foreach dialect {sqlite postgresql mysql} {
+        set compiled [db_compile $batch -dialect $dialect]
+        lappend result [dict get $compiled params] [string match {* VALUES (:p1, :p2), (:p3, :p4)} [dict get $compiled sql]]
+    }
+    set result
+} -result [lrepeat 3 {*}[list {p1 001 p2 London p3 002 p4 {node null}} 1]]
+
+test insert-rows-2 {expression rows support nulls, conflict handling and returning} -body {
+    set rows [list [dict create code [db_value A] name [db_null]] [dict create code [db_param key] name [db_value Paris]]]
+    set query [db_insert_rows [db_insert cities] $rows -expressions]
+    set compiled [db_compile [db_returning [db_on_conflict $query code {}] id code] -dialect postgresql -params {key B}]
+    list [dict get $compiled sql] [dict get $compiled params]
+} -result {{INSERT INTO "cities" ("code", "name") VALUES (:p1, NULL), (:p2, :p3) ON CONFLICT ("code") DO NOTHING RETURNING "id", "code"} {p1 A p2 B p3 Paris}}
+
+test insert-rows-3 {reject mixed sources and invalid rows, including direct statement dictionaries} -body {
+    set insert [db_insert users]
+    set batch [db_insert_rows $insert {{id 1}}]
+    set result {}
+    foreach rows {{} {{}} {{id 1} {x 2}} {{id 1} {id 2 x 3}}} {
+        lappend result [catch {db_insert_rows $insert $rows}]
+    }
+    lappend result [catch {db_values $batch {id 2}}] [catch {db_insert_select $batch id [db_select users]}] \
+        [catch {db_insert_rows [db_values $insert {id 1}] {{id 2}}}] [catch {db_insert_rows [db_update users] {{id 2}}}] \
+        [catch {db_compile [dict replace $batch values {}]}] [catch {db_compile [dict replace $batch rows {}]}] \
+        [catch {db_compile [dict replace $batch rows [list [dict create id [db_value 1]] [dict create x [db_value 2]]]]}] \
+        [expr {[db_clear $batch rows] eq $insert}]
+} -result [lrepeat 12 1]
+
 test select-source-bindings {inner and outer clauses share named parameters in all dialects} -body {
     set inner [db_where [db_select tags -columns label] -expr {parent_id=p.id AND owner=:owner}]
     set source [db_select [db_table parents -as p] -columns [list id [db_alias [db_scalar $inner] label]]]

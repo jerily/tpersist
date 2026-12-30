@@ -21,6 +21,18 @@ proc fresh {{autobegin 1}} {
     }]
     return $db
 }
+test sqlite-insert-rows {one batch binds literals, maps keys by name and rolls back a failed statement} -constraints sqlite -setup {
+    set db [fresh 0]
+} -body {
+    set query [db_insert_rows [db_insert users] {{name Ana age 21} {age 30 name Bob}}]
+    set rows [dict get [db_execute $db [db_returning $query id name age]] rows]
+    set failed [catch {db_execute $db [db_insert_rows [db_insert users] {{name Carol} {name Ana}}]}]
+    list [lsort [lmap row $rows {list [dict get $row name] [dict get $row age]}]] \
+        $failed [llength [dict get [db_execute $db [db_select users]] rows]]
+} -cleanup {
+    db_disconnect $db
+} -result {{{Ana 21} {Bob 30}} 1 2}
+
 # Insert the standard sample users.
 proc populate {db} {
     db_transaction $db {

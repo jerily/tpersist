@@ -209,17 +209,54 @@ static int build(TpContext *c, const char *cmd, int objc, Tcl_Obj *const v[], Tc
                 if(n<0) return TpError(c,"VALIDATION","limit and offset must be nonnegative integers");
                 TpPut(c,d,cmd,TpInt(c,n));
             }
+        } else if (!strcmp(cmd,"insert_rows")) {
+            ARGS(3,4,"insertStatement rowDictionaries ?-expressions?");
+            if (strcmp(k,"insert") || TpGet(c,d,"values") || TpGet(c,d,"insert_select") || TpGet(c,d,"rows"))
+                return TpError(c,"VALIDATION","insert_rows requires an insert without a source");
+            if (objc==4 && strcmp(OPT(3),"-expressions")) return TpError(c,"ARGS","expected -expressions");
+            TpSize count, width;
+            Tcl_Obj **rows, *items=TpList(c);
+            if (Tcl_ListObjGetElements(c->interp,v[2],&count,&rows)!=TCL_OK) return TCL_ERROR;
+            if (!count) return TpError(c,"VALIDATION","insert_rows requires at least one row");
+            if (Tcl_DictObjSize(c->interp,rows[0],&width)!=TCL_OK) return TCL_ERROR;
+            for (TpSize i=0;i<count;i++) {
+                TpSize n;
+                if (Tcl_DictObjSize(c->interp,rows[i],&n)!=TCL_OK) return TCL_ERROR;
+                if (!n || n!=width) return TpError(c,"VALIDATION","expected identical nonempty row columns");
+                Tcl_DictSearch search;
+                Tcl_Obj *key, *val, *row=objc==4?rows[i]:TpDict(c);
+                int done;
+                if (Tcl_DictObjFirst(c->interp,rows[i],&search,&key,&val,&done)!=TCL_OK) return TCL_ERROR;
+                while (!done) {
+                    Tcl_Obj *field=NULL;
+                    Tcl_DictObjGet(NULL,rows[0],key,&field);
+                    if (!field) {
+                        Tcl_DictObjDone(&search);
+                        return TpError(c,"VALIDATION","expected identical nonempty row columns");
+                    }
+                    if (objc==3) {
+                        Tcl_Obj *node=TpNode(c,"value");
+                        TpPut(c,node,"value",val);
+                        TpPut(c,node,"type",TpStr(c,"auto"));
+                        Tcl_DictObjPut(NULL,row,key,node);
+                    }
+                    Tcl_DictObjNext(&search,&key,&val,&done);
+                }
+                Tcl_DictObjDone(&search);
+                if (Tcl_ListObjAppendElement(c->interp,items,row)!=TCL_OK) return TCL_ERROR;
+            }
+            TpPut(c,d,"rows",items);
         } else if (!strcmp(cmd,"insert_select")) {
             ARGS(4,4,"insertStatement columnList selectStatement");
-            if (strcmp(k,"insert") || TpGet(c,d,"values"))
+            if (strcmp(k,"insert") || TpGet(c,d,"values") || TpGet(c,d,"rows"))
                 return TpError(c,"VALIDATION","insert_select requires an insert without values");
             Tcl_Obj *from = TpDict(c);
             TpPut(c,from,"columns",v[2]);
             TpPut(c,from,"select",v[3]);
             TpPut(c,d,"insert_select",from);
         } else if (!strcmp(cmd,"values")) {
-            if (TpGet(c,d,"insert_select"))
-                return TpError(c,"VALIDATION","values cannot be combined with insert_select");
+            if (TpGet(c,d,"insert_select") || TpGet(c,d,"rows"))
+                return TpError(c,"VALIDATION","values cannot be combined with insert_select or insert_rows");
             ARGS(3,4,"statement dictionary ?-expressions?");
             if (!contains("insert update",k)) return TpError(c,"VALIDATION","values requires insert or update");
             if(objc==4 && strcmp(OPT(3),"-expressions")) return TpError(c,"ARGS","expected -expressions");
@@ -264,7 +301,7 @@ static int build(TpContext *c, const char *cmd, int objc, Tcl_Obj *const v[], Tc
             TpPut(c,d,"joins",items);
         } else if (!strcmp(cmd,"clear")) {
             ARGS(3,3,"statement clause");
-            if(!contains("where having order_by group_by returning limit offset distinct values insert_select joins on_conflict with",OPT(2)))
+            if(!contains("where having order_by group_by returning limit offset distinct values rows insert_select joins on_conflict with",OPT(2)))
                 return TpError(c,"ARGS","unknown clause to clear");
             Tcl_DictObjRemove(NULL,d,v[2]);
             if (!strcmp(OPT(2),"with")) Tcl_DictObjRemove(NULL,d,TpStr(c,"recursive"));
