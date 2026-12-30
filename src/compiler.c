@@ -881,6 +881,49 @@ static int selectStatement(Compiler *p,Tcl_Obj *d,int ensureWhere,ProjectionWidt
     return code;
 }
 
+/* Use the first dictionary's order for every tuple, including statements
+ * assembled directly as Tcl dictionaries without calling the builder. */
+static int insertRows(Compiler *p, Tcl_Obj *rows) {
+    TpSize count, width;
+    Tcl_Obj **items;
+    TRY(Tcl_ListObjGetElements(p->c.interp,rows,&count,&items));
+    if (!count) return TpError(&p->c,"VALIDATION","empty insert row list");
+    TRY(Tcl_DictObjSize(p->c.interp,items[0],&width));
+    if (!width) return TpError(&p->c,"VALIDATION","empty insert row");
+    Tcl_DictSearch search;
+    Tcl_Obj *key, *val, *columns=TpList(&p->c);
+    int done;
+    TRY(Tcl_DictObjFirst(p->c.interp,items[0],&search,&key,&val,&done));
+    while (!done) {
+        Tcl_ListObjAppendElement(NULL,columns,key);
+        Tcl_DictObjNext(&search,&key,&val,&done);
+    }
+    Tcl_DictObjDone(&search);
+    Tcl_Obj **names;
+    TRY(Tcl_ListObjGetElements(p->c.interp,columns,&width,&names));
+    ADD(" (");
+    for (TpSize j=0;j<width;j++) {
+        if (j) ADD(", ");
+        TRY(identifier(p,names[j]));
+    }
+    ADD(") VALUES ");
+    for (TpSize i=0;i<count;i++) {
+        TpSize n;
+        TRY(Tcl_DictObjSize(p->c.interp,items[i],&n));
+        if (n!=width) return TpError(&p->c,"VALIDATION","inconsistent insert row columns");
+        if (i) ADD(", ");
+        ADD("(");
+        for (TpSize j=0;j<width;j++) {
+            TRY(Tcl_DictObjGet(p->c.interp,items[i],names[j],&val));
+            if (!val) return TpError(&p->c,"VALIDATION","missing insert row column");
+            if (j) ADD(", ");
+            TRY(expression(p,val,0));
+        }
+        ADD(")");
+    }
+    return TCL_OK;
+}
+
 static int statementBody(Compiler *p,Tcl_Obj *d,int ensureWhere,ProjectionWidth *width) {
     Tcl_Obj *version=required(p,d,"version"), *kind=required(p,d,"kind");
     if(!version || !kind) return TCL_ERROR;
@@ -896,11 +939,16 @@ static int statementBody(Compiler *p,Tcl_Obj *d,int ensureWhere,ProjectionWidth 
     if (!source) return TCL_ERROR;
     int insert=!strcmp(k,"insert"), update=!strcmp(k,"update"), del=!strcmp(k,"delete");
     if(!insert && !update && !del) return TpError(&p->c,"VALIDATION","unknown statement kind");
-    TRY(keys(p,d,insert?"version kind table values returning on_conflict insert_select":update?"version kind table values where returning":"version kind table where returning"));
+    TRY(keys(p,d,insert?"version kind table values rows returning on_conflict insert_select":update?"version kind table values where returning":"version kind table where returning"));
     ADD(insert?"INSERT INTO ":update?"UPDATE ":"DELETE FROM "); TRY(table(p,source,WRITE_TABLE));
     p->writeTarget = TpGet(&p->c, source, "name");
     Tcl_Obj *from = TpGet(&p->c,d,"insert_select");
-    if (from) {
+    Tcl_Obj *rows = TpGet(&p->c,d,"rows");
+    if (rows) {
+        if (from || TpGet(&p->c,d,"values"))
+            return TpError(&p->c,"VALIDATION","rows conflicts with another insert source");
+        TRY(insertRows(p,rows));
+    } else if (from) {
         TRY(keys(p,from,"columns select"));
         if (TpGet(&p->c,d,"values")) return TpError(&p->c,"VALIDATION","insert_select conflicts with values");
         Tcl_Obj *columns = required(p,from,"columns"), *query = required(p,from,"select");

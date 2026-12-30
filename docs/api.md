@@ -185,6 +185,7 @@ ordinary text writes as well as searches.
 | `db_limit statement count` | Replaces limit; nonnegative signed 64-bit integer |
 | `db_offset statement count` | Replaces offset; nonnegative signed 64-bit integer |
 | `db_distinct statement boolean` | Sets DISTINCT; SELECT |
+| `db_insert_rows insertStatement rowDictionaries ?-expressions?` | Inserts multiple rows in a single VALUES clause |
 | `db_values statement dictionary ?-expressions?` | Merges assignments; INSERT, UPDATE |
 | `db_on_conflict statement columnList assignments ?-expressions?` | INSERT conflict target and update assignments; SQLite/PostgreSQL |
 | `db_returning statement expression ?expression ...?` | Appends projections; INSERT, UPDATE, DELETE |
@@ -208,6 +209,21 @@ DELETE allows all rows to be affected, following ordinary SQL semantics.
 
 Use `db_scalar selectStatement` inside a SELECT expression. Its source must
 project one explicit column. Qualify outer references using table aliases.
+Use `db_insert_rows` for a nonempty list of nonempty dictionaries with the
+same keys. Column order follows the first dictionary. Each value is bound
+as data unless you supply `-expressions` and use expression nodes for every
+field (including `db_null` for SQL NULL). Choose a batch size within your
+database's parameter limit. Use a returned key to correlate generated IDs
+because the order of returned rows can vary.
+
+```tcl
+set cities [db_insert_rows [db_insert cities] {{code 001 name London} {name Paris code 002}}]
+set query [db_returning $cities id code]
+```
+
+The insert sources `db_values`, `db_insert_rows` and `db_insert_select`
+are mutually exclusive. Use `db_clear $statement rows` to remove a batch.
+
 Use `db_insert_select insertStatement targetColumns selectStatement` to copy
 rows in one statement. List the target identifiers and the same number of
 explicit source expressions in matching order. Both forms share the enclosing
