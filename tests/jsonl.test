@@ -9,11 +9,11 @@ namespace import ::tpersist::db_*
 
 ::tcltest::testConstraint jsonlMysql [info exists ::env(TPERSIST_TEST_MYSQL)]
 
-proc jsonlSetup {dialect} {
+proc jsonlSetup {dialect args} {
     set options {-database :memory:}
     if {$dialect ne "sqlite"} {set options $::env(TPERSIST_TEST_[string toupper $dialect])}
-    set source [db_connect -dialect $dialect -autobegin false {*}$options]
-    set target [db_connect -dialect $dialect -autobegin false {*}$options]
+    set source [db_connect -dialect $dialect -autobegin false {*}$options {*}$args]
+    set target [db_connect -dialect $dialect -autobegin false {*}$options {*}$args]
     if {$dialect ne "sqlite"} {
         foreach {db suffix} [list $source source $target target] {
             set schema jsonl_[pid]_$suffix
@@ -477,6 +477,54 @@ foreach {dialect constraint} {sqlite jsonlSqlite postgresql jsonlPostgres mysql 
         list $tooLarge $intact $over [dict get $keyError -errorcode] $textKey [dict get $textError -errorcode]
     } -cleanup {jsonlCleanup $db $other $dialect} -result {1 1 1 {TPERSIST SCHEMA} 1 {TPERSIST SCHEMA}}
 }
+
+foreach {dialect constraint} {sqlite jsonlSqlite postgresql jsonlPostgres} {
+    test jsonl-legacy-keys-$dialect {legacy mode preserves TEXT and binary indexes on the selected connections} -constraints $constraint -setup {
+        lassign [jsonlSetup $dialect -legacy_keys true] db other
+        set path [::tcltest::makeFile {} jsonl-backup.jsonl]
+        set file [::tcltest::makeFile {{
+            "version":1,"tables":[{"name":"old_keys","columns":{
+                "name":{"type":"text","unique":true},"digest":{"type":"binary"},
+                "source":{"type":"varchar","length":500},"path":{"type":"varchar","length":500}
+            },"indexes":[{"name":"by_digest","columns":["digest"],"unique":true},
+                         {"name":"by_source_path","columns":["source","path"]}]}]
+        }} legacy-schema.json]
+    } -body {
+        set rejected [catch {db_read_schema $file}]
+        db_apply_schema $db $file
+        db_apply_schema $db $file -additive true
+        set query [db_values [db_insert old_keys] [dict create name [db_value example] \
+            digest [db_value [binary decode hex 00ff] -type binary]] -expressions]
+        db_execute $db $query
+        set exported [db_export_jsonl $db $path -tables old_keys]
+        set imported [db_import_jsonl $other $path]
+        set duplicate [db_values [db_insert old_keys] [dict create name [db_value different] \
+            digest [db_value [binary decode hex 00ff] -type binary]] -expressions]
+        list $rejected $exported $imported [catch {db_execute $other $duplicate}] \
+            [catch {db_read_schema $file -legacy_keys invalid}]
+    } -cleanup {
+        ::tcltest::removeFile legacy-schema.json
+        jsonlCleanup $db $other $dialect
+    } -result {1 {old_keys 1} {old_keys 1} 1 1}
+}
+
+test jsonl-legacy-keys-isolation {opt-in on the export handle cannot relax the destination} -constraints jsonlSqlite -setup {
+    set db [db_connect -database :memory: -autobegin false -legacy_keys true]
+    set strict [db_connect -database :memory: -autobegin false]
+    set path [::tcltest::makeFile {} legacy-keys.jsonl]
+} -body {
+    ::tpersist::_raw $db {CREATE TABLE old_keys (name TEXT UNIQUE)}
+    db_export_jsonl $db $path
+    db_import_jsonl $strict $path
+} -cleanup {
+    db_disconnect $db
+    db_disconnect $strict
+    ::tcltest::removeFile legacy-keys.jsonl
+} -returnCodes error -errorCode {TPERSIST SCHEMA} -match glob -result {*indexed text column*}
+
+test jsonl-legacy-keys-mysql {MySQL cannot opt out of key length validation} -body {
+    db_connect -dialect mysql -legacy_keys true
+} -returnCodes error -result {legacy keys require SQLite or PostgreSQL}
 
 foreach proc {jsonlSetup jsonlCleanup jsonlRead jsonlWrite} {rename $proc {}}
 ::tcltest::cleanupTests

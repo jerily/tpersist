@@ -77,6 +77,13 @@ reserves four bytes, so two `varchar(384)` columns fit together in one key.
 Full-text fields can still index `text`. Existing tables that use `text` in
 ordinary keys require an explicit migration before portable backup.
 
+For pre-existing SQLite or PostgreSQL databases, `db_connect -legacy_keys true`
+allows keys on unbounded text or binary columns and keys over the MySQL byte
+budget. This applies to the selected connection's schema application, index
+creation and JSONL operations. The database still enforces its own limits.
+Use `db_read_schema filename -legacy_keys true` to inspect such a schema
+separately. The default remains strict and MySQL rejects this connection option.
+
 A foreign key has `columns`, `table`, and `referenced_columns`; optional
 `on_delete` and `on_update` use the existing DDL action names. Its `table` may be
 a string or `{"name": "users", "schema": "public"}`. List referenced tables

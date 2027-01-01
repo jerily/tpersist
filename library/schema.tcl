@@ -20,13 +20,17 @@ proc ::tpersist::_flag {dictionary key {default 0}} {
 
 # Build and validate a reusable table definition.
 proc ::tpersist::db_define_table {name columns args} {
+    _defineTable $name $columns 0 {*}$args
+}
+
+proc ::tpersist::_defineTable {name columns legacy args} {
     if {[llength $args] % 2} { _fail ARGS "table options must be name/value pairs" }
     set result [dict create version 1 kind table_def name $name columns $columns]
     foreach {key value} $args {
         if {$key ni {-schema -primary_key -unique -foreign_keys -virtual}} { _fail ARGS "unknown table option: $key" }
         dict set result [string range $key 1 end] $value
     }
-    _validateTable $result
+    _validateTable $result $legacy
     return $result
 }
 
@@ -43,8 +47,10 @@ proc ::tpersist::_columnList {columns available dialect} {
 }
 
 # InnoDB DYNAMIC, 16 KiB pages, utf8mb4. The budget covers the whole key.
-proc ::tpersist::_validateKey {names columns} {
+proc ::tpersist::_validateKey {names columns {legacy 0}} {
     _columnList $names $columns sqlite
+    # Old SQLite and PostgreSQL schemas can predate the MySQL key budget.
+    if {$legacy} return
     set bytes 0
     foreach name $names {
         set spec [dict get $columns $name]
@@ -113,7 +119,7 @@ proc ::tpersist::_validateStringValue {spec value field errorCode} {
 }
 
 # Check column types, defaults, and table constraints.
-proc ::tpersist::_validateTable {definition} {
+proc ::tpersist::_validateTable {definition {legacy 0}} {
     _fields $definition {version kind name schema columns primary_key unique foreign_keys virtual}
     if {[dict get $definition version] ne "1" || [dict get $definition kind] ne "table_def"} {
         _fail VALIDATION "expected a version 1 table definition"
@@ -175,20 +181,20 @@ proc ::tpersist::_validateTable {definition} {
             if {[_flag [dict get $columns $name] auto_increment]} { _fail VALIDATION "composite primary keys cannot use auto_increment" }
         }
     }
-    if {[llength $pk]} {_validateKey $pk $columns}
+    if {[llength $pk]} {_validateKey $pk $columns $legacy}
     dict for {name spec} $columns {
-        if {[_flag $spec unique]} {_validateKey [list $name] $columns}
+        if {[_flag $spec unique]} {_validateKey [list $name] $columns $legacy}
         if {[dict exists $spec default value]} {
             _validateStringValue $spec [dict get $spec default value] "default on $name" SCHEMA
         }
     }
     if {[dict exists $definition unique]} {
-        foreach names [dict get $definition unique] {_validateKey $names $columns}
+        foreach names [dict get $definition unique] {_validateKey $names $columns $legacy}
     }
     if {[dict exists $definition foreign_keys]} {
         foreach fk [dict get $definition foreign_keys] {
             _fields $fk {columns table referenced_columns on_delete on_update}
-            _validateKey [dict get $fk columns] $columns
+            _validateKey [dict get $fk columns] $columns $legacy
             _columnList [dict get $fk referenced_columns] {} sqlite
             if {[llength [dict get $fk columns]] != [llength [dict get $fk referenced_columns]]} {
                 _fail VALIDATION "foreign key column counts must match"
@@ -400,8 +406,8 @@ proc ::tpersist::_columnSql {name spec dialect} {
 }
 
 # Compile a table definition for the selected dialect.
-proc ::tpersist::_createTableSql {definition dialect ifNotExists} {
-    set pk [_validateTable $definition]
+proc ::tpersist::_createTableSql {definition dialect ifNotExists {legacy 0}} {
+    set pk [_validateTable $definition $legacy]
     if {$dialect eq "sqlite" && [dict exists $definition virtual]} {
         dict for {field search} [dict get $definition virtual] {
             set id [dict get $search document_id]
@@ -492,7 +498,7 @@ proc ::tpersist::db_create_table {handle definition args} {
     set flag [_ddlOption $args -if_not_exists]
     set dialect [db_dialect $handle]
     set definition [_prefixedDefinition $definition $dialect $prefix]
-    set sql [_createTableSql $definition $dialect $flag]
+    set sql [_createTableSql $definition $dialect $flag [_flag [_connection $handle] legacy_keys]]
     if {$dialect eq "sqlite"} {_requireUtf8 $handle $definition}
     if {[dict exists $definition virtual] && [dict size [dict get $definition virtual]]} {
         set plan [_ftsPlan $handle $definition 0]
@@ -556,7 +562,7 @@ proc ::tpersist::db_create_index {handle name table columns args} {
         dict set specs $key [_nativeKeySpec [dict get $metadata types $key] $dialect]
         lappend keys $key
     }
-    _validateKey $keys $specs
+    _validateKey $keys $specs [_flag [_connection $handle] legacy_keys]
     _ddl $handle $sql
 }
 

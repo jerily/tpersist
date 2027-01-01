@@ -77,6 +77,7 @@ proc ::tpersist::_mysqlRestoreSession {handle saved} {
 # replace a previous backup. PostgreSQL cursors avoid buffering entire tables.
 proc ::tpersist::db_export_jsonl {handle path args} {
     _jsonlReady $handle
+    set legacy [_flag [_connection $handle] legacy_keys]
     set options [_jsonlOptions $path {*}$args]
     set schema [_backupSchema $handle [dict get $options schema]]
     set dialect [db_dialect $handle]
@@ -103,7 +104,7 @@ proc ::tpersist::db_export_jsonl {handle path args} {
             lappend snapshots $snapshot
         }
         set schemaJson [::tjson::typed_to_json [list M [dict create version {N 1} tables [list L $snapshots]]]]
-        set definitions [_backupOrder [dict get [_schemaDocument $schemaJson] tables]]
+        set definitions [_backupOrder [dict get [_schemaDocument $schemaJson $legacy] tables]]
         set snapshots [lmap definition $definitions {dict get $byName [dict get $definition name]}]
         set channel [file tempfile temporary [file join [file dirname $path] .tpersist-jsonl-]]
         if {[dict get $options gzip]} {zlib push gzip $channel}
@@ -182,11 +183,11 @@ proc ::tpersist::_jsonlRow {channel table columns row} {
     _jsonlWrite $channel [dict create table [list S $table] values [list M $values]]
 }
 
-proc ::tpersist::_jsonlHeader {root} {
+proc ::tpersist::_jsonlHeader {root {legacy 0}} {
     set fields [_schemaFields $root {format version dialect created_at schema} {format version dialect schema} backup]
     if {[_schemaNode [dict get $fields format] string backup.format] ne "tpersist" ||
         [_schemaNode [dict get $fields version] number backup.version] ne "1"} {_fail JSON "unsupported JSONL backup format"}
-    set schema [_schemaFromNode [dict get $fields schema]]
+    set schema [_schemaFromNode [dict get $fields schema] $legacy]
     # Archives name tables within a schema, never destination schemas or SQL.
     foreach definition [dict get $schema tables] {
         if {[dict exists $definition schema]} {_fail JSON "backup tables must be unqualified"}
@@ -203,6 +204,7 @@ proc ::tpersist::_jsonlHeader {root} {
 # in a single transaction. SQLite and PostgreSQL roll back DDL as well as rows.
 proc ::tpersist::db_import_jsonl {handle path args} {
     _jsonlReady $handle
+    set legacy [_flag [_connection $handle] legacy_keys]
     set options [_jsonlOptions $path {*}$args]
     set schema [_backupSchema $handle [dict get $options schema]]
     set dialect [db_dialect $handle]
@@ -217,7 +219,7 @@ proc ::tpersist::db_import_jsonl {handle path args} {
         }
         fconfigure $channel -translation binary
         if {![::tjson::jsonl_gets -handle $channel root]} {_fail JSON "empty JSONL backup"}
-        try {set document [_jsonlHeader $root]} finally {::tjson::destroy $root}
+        try {set document [_jsonlHeader $root $legacy]} finally {::tjson::destroy $root}
         set definitions [_backupOrder [dict get $document tables]]
         set allNames [lmap definition $definitions {dict get $definition name}]
         set selected $allNames
@@ -261,9 +263,9 @@ proc ::tpersist::db_import_jsonl {handle path args} {
             } else {
                 if {$dialect eq "postgresql"} {_raw $handle "LOCK TABLE [_tableName $target $dialect] IN ACCESS EXCLUSIVE MODE"}
                 set live [_backupTable $handle $schema $name]
-                set liveDoc [_schemaDocument [::tjson::typed_to_json [list M [dict create version {N 1} tables [list L [list $live]]]]]]
+                set liveDoc [_schemaDocument [::tjson::typed_to_json [list M [dict create version {N 1} tables [list L [list $live]]]]] $legacy]
                 set liveTable [lindex [dict get $liveDoc tables] 0]
-                if {[db_schema_sql $liveTable -dialect $dialect] ne [db_schema_sql $definition -dialect $dialect]} {_fail SCHEMA "existing table does not match archived schema: $name"}
+                if {[_createTableSql $liveTable $dialect 0 $legacy] ne [_createTableSql $definition $dialect 0 $legacy]} {_fail SCHEMA "existing table does not match archived schema: $name"}
                 if {[dict exists $liveTable virtual]} {
                     dict for {field spec} [dict get $liveTable virtual] {
                         if {![dict exists $definition virtual $field] || $spec ne [dict get $definition virtual $field]} {

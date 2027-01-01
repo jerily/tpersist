@@ -104,6 +104,11 @@ foreign-key dependencies: include parents or provision them in the destination.
 The importer validates the entire archive even when selecting only some tables.
 Import into a database that is not being used by the application.
 
+For legacy SQLite or PostgreSQL schemas with indexed text, binary or oversized
+keys, open both the export and restore connections with `-legacy_keys true`.
+The archive format is unchanged. Restoring those keys requires the same opt-in
+and a database that supports them. See [schema validation](schema-json.md).
+
 The schema snapshot implementation supports the portable tpersist schema
 vocabulary. It rejects custom types/collations, unmanaged generated columns,
 expression defaults (including PostgreSQL serial/`nextval` defaults), checks

@@ -95,14 +95,14 @@ proc ::tpersist::_schemaDefault {node type path} {
 }
 
 # Parse with tjson and release the document after validation.
-proc ::tpersist::_schemaDocument {text} {
+proc ::tpersist::_schemaDocument {text {legacy 0}} {
     package require tjson 1.0.27
     if {[catch {::tjson::parse $text} root]} { _fail JSON $root }
-    try { return [_schemaFromNode $root] } finally { ::tjson::destroy $root }
+    try { return [_schemaFromNode $root $legacy] } finally { ::tjson::destroy $root }
 }
 
 # Convert version 1 JSON into table and index definitions.
-proc ::tpersist::_schemaFromNode {root} {
+proc ::tpersist::_schemaFromNode {root {legacy 0}} {
     set root [_schemaFields $root {version tables} {version tables} schema]
     if {[_schemaNode [dict get $root version] number schema.version] ne "1"} {
         _fail SCHEMA "unsupported schema format version; expected 1"
@@ -181,7 +181,7 @@ proc ::tpersist::_schemaFromNode {root} {
             }
             lappend args -virtual $virtual
         }
-        set definition [db_define_table $name $columns {*}$args]
+        set definition [_defineTable $name $columns $legacy {*}$args]
         lappend tables $definition
         if {![dict exists $table indexes]} { continue }
         foreach indexNode [_schemaNode [dict get $table indexes] array $path.indexes] {
@@ -192,7 +192,7 @@ proc ::tpersist::_schemaFromNode {root} {
             if {[dict exists $seenIndexes $key]} { _fail SCHEMA "duplicate index: $indexName" }
             dict set seenIndexes $key 1
             set names [_schemaNames [dict get $index columns] $path.indexes.columns]
-            _validateKey $names $columns
+            _validateKey $names $columns $legacy
             set unique 0; set descending {}
             if {[dict exists $index unique]} { set unique [_schemaNode [dict get $index unique] boolean $path.indexes.unique] }
             if {[dict exists $index descending]} { set descending [_schemaNames [dict get $index descending] $path.indexes.descending] }
@@ -206,13 +206,14 @@ proc ::tpersist::_schemaFromNode {root} {
 
 # Reading does no database work; callers may inspect the definitions or pass
 # individual tables to db_schema_sql before applying the file.
-proc ::tpersist::db_read_schema {filename} {
+proc ::tpersist::db_read_schema {filename args} {
+    set legacy [_ddlOption $args -legacy_keys]
     set channel [open $filename r]
     try {
         fconfigure $channel -encoding utf-8 -translation auto
         set text [read $channel]
     } finally { close $channel }
-    return [_schemaDocument $text]
+    return [_schemaDocument $text $legacy]
 }
 
 # Check MySQL index metadata without starting a transaction.
@@ -287,14 +288,14 @@ proc ::tpersist::_schemaColumnKey {name dialect} {
 }
 
 # Plan portable column additions; constraints on existing tables need migrations.
-proc ::tpersist::_schemaAdditions {handle definitions dialect} {
+proc ::tpersist::_schemaAdditions {handle definitions dialect {legacy 0}} {
     set statements {}
     foreach definition $definitions {
         set existing [_schemaTableColumns $handle $definition $dialect]
         if {$existing eq {}} { continue }
         set columns {}
         foreach name [dict get $existing columns] { dict set columns [_schemaColumnKey $name $dialect] 1 }
-        set constrained [_validateTable $definition]
+        set constrained [_validateTable $definition $legacy]
         if {[dict exists $definition unique]} {
             foreach names [dict get $definition unique] { lappend constrained {*}$names }
         }
@@ -321,7 +322,8 @@ proc ::tpersist::db_apply_schema {handle filename args} {
     set additive [_ddlOption $args -additive]
     set c [_connection $handle]
     set dialect [dict get $c dialect]
-    set document [db_read_schema $filename]
+    set legacy [_flag $c legacy_keys]
+    set document [db_read_schema $filename -legacy_keys $legacy]
     if {$dialect eq "mysql" && [dict get $c transaction]} {
         _fail TRANSACTION "MySQL schema commands require no active transaction because DDL can commit implicitly"
     }
@@ -337,13 +339,13 @@ proc ::tpersist::db_apply_schema {handle filename args} {
     }
     # Validate every statement for this dialect before issuing any DDL, even
     # when the corresponding table/index already exists.
-    foreach definition [dict get $document tables] { _createTableSql $definition $dialect 1 }
+    foreach definition [dict get $document tables] { _createTableSql $definition $dialect 1 $legacy }
     foreach index [dict get $document indexes] {
         _createIndexSql [dict get $index name] [dict get $index table] [dict get $index columns] $dialect \
             -unique [dict get $index unique] -descending [dict get $index descending]
     }
     set additions {}
-    if {$additive} { set additions [_schemaAdditions $handle [dict get $document tables] $dialect] }
+    if {$additive} { set additions [_schemaAdditions $handle [dict get $document tables] $dialect $legacy] }
     set searchPlans {}
     foreach definition [dict get $document tables] {
         if {$additive || [dict exists $definition virtual]} {
@@ -354,7 +356,7 @@ proc ::tpersist::db_apply_schema {handle filename args} {
     if {$dialect eq "sqlite"} {
         foreach definition [dict get $document tables] {_requireUtf8 $handle $definition}
     }
-    foreach definition [dict get $document tables] { _ddl $handle [_createTableSql $definition $dialect 1] }
+    foreach definition [dict get $document tables] { _ddl $handle [_createTableSql $definition $dialect 1 $legacy] }
     foreach sql $additions { _ddl $handle $sql }
     foreach index [dict get $document indexes] {
         if {$dialect eq "mysql" && [_schemaMysqlIndexExists $handle $index]} { continue }

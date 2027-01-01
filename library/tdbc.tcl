@@ -61,12 +61,17 @@ proc ::tpersist::db_connect {args} {
     if {[llength $args] % 2} { _fail ARGS "connection options must be name/value pairs" }
     set dialect sqlite
     set autobegin 1
+    set legacy 0
     set database {}
     set options {}
     foreach {key val} $args {
         switch -- $key {
             -dialect { set dialect [_dialect $val] }
             -database { set database $val }
+            -legacy_keys {
+                if {![string is boolean -strict $val]} {_fail ARGS "-legacy_keys requires a boolean"}
+                set legacy [expr {!!$val}]
+            }
             -autobegin {
                 if {![string is boolean -strict $val]} { _fail ARGS "-autobegin requires a boolean" }
                 set autobegin [expr {!!$val}]
@@ -75,11 +80,12 @@ proc ::tpersist::db_connect {args} {
         }
     }
     if {$database ne {}} {lappend options -database $database}
-    return [_connect $dialect [_adapter $dialect] $options $autobegin]
+    if {$legacy && $dialect eq "mysql"} {_fail SCHEMA "legacy keys require SQLite or PostgreSQL"}
+    return [_connect $dialect [_adapter $dialect] $options $autobegin $legacy]
 }
 
 # The adapter owns driver setup. The core owns the connection after connect returns.
-proc ::tpersist::_connect {dialect adapter options autobegin} {
+proc ::tpersist::_connect {dialect adapter options autobegin {legacy 0}} {
     variable connections
     variable serial
     try {
@@ -105,7 +111,7 @@ proc ::tpersist::_connect {dialect adapter options autobegin} {
     }
     set handle tpersist:db[incr serial]
     dict set connections $handle [dict create command $command dialect $dialect \
-        transaction 0 savepoints {} autobegin $autobegin]
+        transaction 0 savepoints {} autobegin $autobegin legacy_keys $legacy]
     return $handle
 }
 
